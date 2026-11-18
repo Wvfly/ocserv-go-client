@@ -189,6 +189,41 @@ func buildRouteArgs(verb, cidr, name, via string) []string {
 	return args
 }
 
+// defaultRouteMetric 是默认路由（0.0.0.0/0 指向 TUN）的显式路由 metric。
+//
+// Windows 选路规则：最长前缀优先；前缀等长（本场景都是 /0）时 metric 小者优先。
+// netsh add route 不带 metric 时由系统按链路速度推算，TUN 通常得到 257，
+// 而物理网卡默认路由常为 25~45，于是流量全走物理网卡、VPN 不通。
+// 显式 metric=1 保证 VPN 默认路由胜出。
+//
+// 注意：这是"路由 metric"，与 buildSetMetricArgs 设置的"接口 metric"是两个概念，
+// 接口 metric=1 不会自动让路由 metric 变成 1（现场 257 即因此而来）。
+const defaultRouteMetric = 1
+
+// buildRouteArgsWithMetric 在 buildRouteArgs 之上为 add 命令附加显式 metric=<n>。
+// 仅用于默认路由指向 TUN 的场景；其它路由（网关例外 /32、LAN、隧道具体网段）
+// 必须继续调用 buildRouteArgs，绝不能带 metric，避免改变其选路优先级。
+//
+// 参数顺序遵循 Microsoft Learn 语法：
+//
+//	netsh interface ipv4 add route <prefix> <interface> [nexthop] [metric=N]
+//	on-link（via 为空）：... add route 0.0.0.0/0 "govpn0" metric=1
+//	带 nexthop：         ... add route <cidr> <iface> <via> metric=1
+//
+// 约束：
+//   - 仅 verb=="add" 生效；delete 按 prefix+iface+nexthop 匹配，带 metric 反而删不掉；
+//   - metric<=0 时退化为 buildRouteArgs（不附加 metric）；
+//   - buildRouteArgs 校验失败返回 nil 时原样返回 nil。
+//
+// 调用方负责判定是否为默认路由（本函数不按 cidr 自行判断，保持纯参数拼接语义）。
+func buildRouteArgsWithMetric(verb, cidr, name, via string, metric int) []string {
+	args := buildRouteArgs(verb, cidr, name, via)
+	if args == nil || verb != "add" || metric <= 0 {
+		return args
+	}
+	return append(args, fmt.Sprintf("metric=%d", metric))
+}
+
 // buildDNSArgs: 主用 set ... static IP primary validate=no；备用 add ... IP index=N validate=no。
 func buildDNSArgs(name string, servers []net.IP) [][]string {
 	if !validIfaceName.MatchString(name) || len(servers) == 0 {

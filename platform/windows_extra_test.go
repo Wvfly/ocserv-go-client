@@ -170,8 +170,8 @@ func TestAddRoutesGatewayExceptionConservativeBranches(t *testing.T) {
 			if len(calls) != tc.wantCallCount {
 				t.Fatalf("应产生 %d 条路由调用，实际 %d: %v", tc.wantCallCount, len(calls), calls)
 			}
-			if calls[0] != `interface ipv4 add route 0.0.0.0/0 "govpn0"` {
-				t.Fatalf("应只加默认路由走 TUN，实际: %s", calls[0])
+			if calls[0] != `interface ipv4 add route 0.0.0.0/0 "govpn0" metric=1` {
+				t.Fatalf("应只加带 metric=1 的默认路由走 TUN，实际: %s", calls[0])
 			}
 			if len(p.addedRoutes) != tc.wantCallCount {
 				t.Fatalf("addedRoutes 记录数不符: %d", len(p.addedRoutes))

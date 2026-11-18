@@ -80,9 +80,20 @@ func (p *windowsPlatform) addPlanRoute(dest net.IPNet, iface, via string,
 //     它不是本次新建的路由，回滚不应删除它（可能是建连 AddRoutes 或上次策略残留）。
 //
 // 其余语义（参数校验、错误包裹、成功登记）与 addPlanRoute 一致。
+// metric=0 表示不附加显式 metric（普通路由的默认行为）；默认路由走
+// addPlanRouteIdempotentWithMetric 传 defaultRouteMetric。
 func (p *windowsPlatform) addPlanRouteIdempotent(dest net.IPNet, iface, via string,
 	added *[]routeSpec, undo *[]func() error) error {
-	args := buildRouteArgs("add", dest.String(), iface, via)
+	return p.addPlanRouteIdempotentWithMetric(dest, iface, via, 0, added, undo)
+}
+
+// addPlanRouteIdempotentWithMetric 与 addPlanRouteIdempotent 语义完全一致，
+// 仅为 add 命令附加显式 metric（当前仅默认路由 0.0.0.0/0 使用）。
+// routeSpec 三元组不含 metric：metric 不是路由身份，delete 仍按 prefix+iface+nexthop 匹配，
+// 因此幂等识别与 ClearPlan/Restore 的清理逻辑完全不受影响。
+func (p *windowsPlatform) addPlanRouteIdempotentWithMetric(dest net.IPNet, iface, via string, metric int,
+	added *[]routeSpec, undo *[]func() error) error {
+	args := buildRouteArgsWithMetric("add", dest.String(), iface, via, metric)
 	if args == nil {
 		return fmt.Errorf("%w: 构造策略路由命令失败（dest=%s iface=%q）", ErrTunnelSetup, dest.String(), iface)
 	}
@@ -206,7 +217,9 @@ func (p *windowsPlatform) ApplyPlan(plan *RoutePlan) error {
 		// 或上次策略残留），正是全局路由期望状态，不能当作致命失败全量回滚并置 failed。
 		// SSH 红线不变：0.0.0.0/0 仍只由 DefaultRoute 承载，下方 TunnelRoutes 的
 		// H1 二次拦截照旧拒绝任何混入的默认路由。
-		if err := p.addPlanRouteIdempotent(plan.DefaultRoute.Dest, p.devName, "", &added, &undo); err != nil {
+		// 这里显式传 defaultRouteMetric：与 set interface metric=1（接口 metric）不同，
+		// 路由 metric 必须写在 add route 上，否则系统自动算出 257 被物理网卡默认路由压过。
+		if err := p.addPlanRouteIdempotentWithMetric(plan.DefaultRoute.Dest, p.devName, "", defaultRouteMetric, &added, &undo); err != nil {
 			return fail(fmt.Errorf("添加默认路由失败: %w", err))
 		}
 

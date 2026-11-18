@@ -187,7 +187,16 @@ func (p *windowsPlatform) AddRoutes(dev TUNDevice, routes []model.Route) error {
 		if r.Via != nil && r.Via.To4() != nil {
 			via = r.Via.To4().String()
 		}
-		args := buildRouteArgs("add", cidr, name, via)
+		var args []string
+		if isDefaultIPv4Route(r.Dest) {
+			// 默认路由指向 TUN 必须显式低 metric，否则系统自动算出 257，
+			// 被物理网卡默认路由（本现场 metric=45）压过，VPN 无法上网。
+			// SSH 红线不变：0.0.0.0/0 仍只指向 TUN；上方网关例外 /32 走原物理接口，
+			// 保持不带 metric，保护 DTLS/SSH 回包。
+			args = buildRouteArgsWithMetric("add", cidr, name, via, defaultRouteMetric)
+		} else {
+			args = buildRouteArgs("add", cidr, name, via)
+		}
 		if args == nil {
 			return fmt.Errorf("%w: 构造路由命令失败（%s）", ErrTunnelSetup, cidr)
 		}

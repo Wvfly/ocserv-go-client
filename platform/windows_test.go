@@ -253,8 +253,8 @@ func TestWindowsAddRoutesGatewayException(t *testing.T) {
 	if calls[0] != `interface ipv4 add route 192.168.1.1/32 12` {
 		t.Fatalf("第一条应为 gw/32 走原接口索引（裸写）的例外路由，实际: %s", calls[0])
 	}
-	if calls[1] != `interface ipv4 add route 0.0.0.0/0 "govpn0"` {
-		t.Fatalf("第二条应为默认路由走 TUN，实际: %s", calls[1])
+	if calls[1] != `interface ipv4 add route 0.0.0.0/0 "govpn0" metric=1` {
+		t.Fatalf("第二条应为带 metric=1 的默认路由走 TUN，实际: %s", calls[1])
 	}
 	if len(p.addedRoutes) != 2 {
 		t.Fatalf("应记录 2 条路由供 Restore 逆序删除，实际 %d", len(p.addedRoutes))

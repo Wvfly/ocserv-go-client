@@ -1,7 +1,7 @@
 // T04 XSS 防护回归测试（QA 独立补强）：
-//  1) 服务端 JSON  envelope 必须对 HTML 敏感字符做转义（json.Encoder 默认 EscapeHTML）；
-//  2) 内联页面必须定义 escapeHtml，并覆盖 & < > " ' 五个危险字符；
-//  3) 所有来自 API 的动态字段在写入 innerHTML 时必须经 escapeHtml 包裹，
+//  1. 服务端 JSON  envelope 必须对 HTML 敏感字符做转义（json.Encoder 默认 EscapeHTML）；
+//  2. 内联页面必须定义 escapeHtml，并覆盖 & < > " ' 五个危险字符；
+//  3. 所有来自 API 的动态字段在写入 innerHTML 时必须经 escapeHtml 包裹，
 //     且不得出现裸拼接（服务端数据是唯一不可信来源）。
 //
 // 仅用标准 testing 包，不改 go.mod。
@@ -60,10 +60,10 @@ func TestAppHTMLEscapeHtmlCoverage(t *testing.T) {
 // 这些字段是页面唯一不可信数据来源，漏转义即为存储型 XSS 注入点。
 func TestAppHTMLDynamicFieldsEscaped(t *testing.T) {
 	for _, safe := range []string{
-		"escapeHtml(r.CIDR)",       // 路由 CIDR（规则表 + 生效表）
-		"escapeHtml(viaText(r))",   // via 文案
-		"escapeHtml(label.text)",   // origin 文案
-		"escapeHtml(fmtBytes(",     // 流量字节格式化
+		"escapeHtml(r.cidr)",     // 路由 CIDR（规则表 + 生效表）
+		"escapeHtml(viaText(r))", // via 文案
+		"escapeHtml(label.text)", // origin 文案
+		"escapeHtml(fmtBytes(",   // 流量字节格式化
 	} {
 		if !strings.Contains(appHTML, safe) {
 			t.Errorf("页面缺少对动态字段的转义调用 %q", safe)
@@ -71,7 +71,7 @@ func TestAppHTMLDynamicFieldsEscaped(t *testing.T) {
 	}
 	// 裸拼接检测：路由对象的字段不得直接拼进 innerHTML（须经 escapeHtml）。
 	for _, unsafe := range []string{
-		"+r.CIDR", "+r.Via", "+r.Origin", "+status.Server", "+status.LocalIP",
+		"+r.cidr", "+r.via", "+r.origin", "+status.server", "+status.local_ip",
 	} {
 		if strings.Contains(appHTML, unsafe) {
 			t.Errorf("检测到未转义的动态字段拼接 %q", unsafe)

@@ -540,21 +540,21 @@
 
   function renderStatus(){
     if(!status) return;
-    const on = !!status.Connected;
+    const on = !!status.connected;
     $("statusBadge").className = "badge " + (on ? "on" : "off");
     $("statusBadgeText").textContent = on ? "已连接" : "未连接";
-    $("mServer").textContent = status.Server || "—";
-    $("mIp").textContent = status.LocalIP || "—";
-    $("mTunnel").textContent = status.Tunnel ? String(status.Tunnel).toUpperCase() : "—";
-    $("mMtu").textContent = status.MTU ? String(status.MTU) : "—";
-    $("mUptime").textContent = on ? fmtUptime(status.UptimeSec) : "—";
+    $("mServer").textContent = status.server || "—";
+    $("mIp").textContent = status.local_ip || "—";
+    $("mTunnel").textContent = status.tunnel ? String(status.tunnel).toUpperCase() : "—";
+    $("mMtu").textContent = status.mtu ? String(status.mtu) : "—";
+    $("mUptime").textContent = on ? fmtUptime(status.uptime_sec) : "—";
     $("mTraffic").innerHTML = on
-      ? '<span class="tx-up">↑</span> '+escapeHtml(fmtBytes(status.TXBytes))+
-        ' <span class="unit">/</span> <span class="tx-down">↓</span> '+escapeHtml(fmtBytes(status.RXBytes))
+      ? '<span class="tx-up">↑</span> '+escapeHtml(fmtBytes(status.tx_bytes))+
+        ' <span class="unit">/</span> <span class="tx-down">↓</span> '+escapeHtml(fmtBytes(status.rx_bytes))
       : "—";
     const applyMap = {applied:"已应用", dirty:"待应用", partial_reconnect:"部分待重连", failed:"应用失败"};
-    $("applyStateText").textContent = applyMap[status.ApplyStatus] || (policyView && applyMap[policyView.ApplyStatus]) || "已应用";
-    $("applyState").classList.toggle("dirty", status.ApplyStatus === "dirty");
+    $("applyStateText").textContent = applyMap[status.apply_status] || (policyView && applyMap[policyView.apply_status]) || "已应用";
+    $("applyState").classList.toggle("dirty", status.apply_status === "dirty");
   }
 
   function showDisconnected(){
@@ -569,7 +569,7 @@
   function renderStrategies(){
     const grid = $("strategyGrid");
     grid.innerHTML = "";
-    const mode = policyView ? policyView.Mode : (status && status.Mode) || "tunnel_only";
+    const mode = policyView ? policyView.mode : (status && status.mode) || "tunnel_only";
     ORDER.forEach(key=>{
       const s = STRATEGIES[key];
       const el = document.createElement("div");
@@ -584,7 +584,7 @@
   }
 
   function renderNote(){
-    const mode = policyView ? policyView.Mode : (status && status.Mode) || "tunnel_only";
+    const mode = policyView ? policyView.mode : (status && status.mode) || "tunnel_only";
     const s = STRATEGIES[mode] || STRATEGIES.tunnel_only;
     const note = $("strategyNote");
     note.className = "strategy-note " + s.level;
@@ -595,23 +595,23 @@
     return ORIGIN_LABEL[origin] || {cls:"", text:"未知来源"};
   }
   function viaText(rule){
-    return rule.Via === "physical" ? "物理网卡" : "tun0 (govpn)";
+    return rule.via === "physical" ? "物理网卡" : "tun0 (govpn)";
   }
 
   function renderRules(){
     const body = $("routeBody");
     body.innerHTML = "";
-    const rules = (policyView && policyView.Rules) || [];
+    const rules = (policyView && policyView.rules) || [];
     if(!rules.length){
       body.innerHTML = '<tr><td colspan="4" class="empty">暂无路由规则</td></tr>';
       updateAddControls();
       return;
     }
     rules.forEach((r,i)=>{
-      const label = originLabel(r.Origin);
+      const label = originLabel(r.origin);
       const tr = document.createElement("tr");
       tr.innerHTML =
-        '<td class="mono">'+escapeHtml(r.CIDR)+(r.Deleted?' <span class="tag">下次连接生效</span>':'')+'</td>'+
+        '<td class="mono">'+escapeHtml(r.cidr)+(r.deleted?' <span class="tag">下次连接生效</span>':'')+'</td>'+
         '<td>'+escapeHtml(viaText(r))+'</td>'+
         '<td><span class="tag '+label.cls+'">'+escapeHtml(label.text)+'</span></td>'+
         '<td><button class="del" title="删除该路由" data-i="'+i+'">删除</button></td>';
@@ -622,8 +622,8 @@
         const idx = +btn.getAttribute("data-i");
         const target = rules[idx];
         if(!target) return;
-        api("/api/routes/"+encodeURIComponent(target.CIDR), {method:"DELETE"})
-          .then(()=>{ toast("已移除 "+target.CIDR); refreshAll(); })
+        api("/api/routes/"+encodeURIComponent(target.cidr), {method:"DELETE"})
+          .then(()=>{ toast("已移除 "+target.cidr); refreshAll(); })
           .catch(e=>toast(e.message, true));
       });
     });
@@ -633,8 +633,8 @@
   function renderActiveRoutes(){
     const body = $("activeRouteBody");
     body.innerHTML = "";
-    const routes = (status && status.Routes) || [];
-    if(!status || !status.Connected){
+    const routes = (status && status.routes) || [];
+    if(!status || !status.connected){
       body.innerHTML = '<tr><td colspan="5" class="empty">连接后显示生效路由</td></tr>';
       $("activeRouteCount").textContent = "未连接";
       return;
@@ -644,14 +644,14 @@
       $("activeRouteCount").textContent = "已生效 0 条";
       return;
     }
-    const pending = status.ApplyStatus === "partial_reconnect" || status.ApplyStatus === "dirty";
+    const pending = status.apply_status === "partial_reconnect" || status.apply_status === "dirty";
     routes.forEach(r=>{
-      const label = originLabel(r.Origin);
+      const label = originLabel(r.origin);
       const tr = document.createElement("tr");
       tr.innerHTML =
-        '<td class="mono">'+escapeHtml(r.CIDR)+'</td>'+
+        '<td class="mono">'+escapeHtml(r.cidr)+'</td>'+
         '<td>'+escapeHtml(viaText(r))+'</td>'+
-        '<td class="mono">'+escapeHtml(r.Via === "physical" ? "物理网卡" : "govpn0")+'</td>'+
+        '<td class="mono">'+escapeHtml(r.via === "physical" ? "物理网卡" : "govpn0")+'</td>'+
         '<td><span class="tag '+label.cls+'">'+escapeHtml(label.text)+'</span></td>'+
         '<td><span class="ar-status'+(pending?" pending":"")+'"><span class="ar-dot"></span>'+
           (pending?"待应用":"已生效")+'</span></td>';
@@ -661,8 +661,8 @@
   }
 
   function selectStrategy(key){
-    if(key === (policyView && policyView.Mode)) return;
-    if(!status || !status.Connected){ toast("当前未连接，无法切换策略", true); return; }
+    if(key === (policyView && policyView.mode)) return;
+    if(!status || !status.connected){ toast("当前未连接，无法切换策略", true); return; }
     let confirmed = true;
     if(key === "global" || key === "global_exclude_lan"){
       confirmed = window.confirm("高危：全局策略将改变默认路由。Linux 走策略路由保护 SSH 回包；Windows 为降级实现无法完全保护。确认继续？");
@@ -674,9 +674,9 @@
   }
 
   function updateAddControls(){
-    const mode = policyView ? policyView.Mode : "";
+    const mode = policyView ? policyView.mode : "";
     const isCustom = mode === "custom";
-    const on = !!(status && status.Connected);
+    const on = !!(status && status.connected);
     $("cidrInput").disabled = !isCustom || !on;
     $("addBtn").disabled = !isCustom || !on;
     $("cidrInput").placeholder = isCustom
@@ -710,7 +710,7 @@
   }
 
   function apply(){
-    if(!status || !status.Connected){ toast("当前未连接，无法应用策略", true); return; }
+    if(!status || !status.connected){ toast("当前未连接，无法应用策略", true); return; }
     api("/api/apply", {method:"POST"})
       .then(r=>{
         toast("策略已应用："+((r&&r.status)||"applied"));
@@ -768,9 +768,9 @@
     $("vLat").textContent = "—";
   }
   function sampleTraffic(){
-    if(!status || !status.Connected){ setChartsFrozen(true); return; }
+    if(!status || !status.connected){ setChartsFrozen(true); return; }
     const now = Date.now();
-    const rx = Number(status.RXBytes)||0, tx = Number(status.TXBytes)||0;
+    const rx = Number(status.rx_bytes)||0, tx = Number(status.tx_bytes)||0;
     if(lastRX !== null && now > lastSample){
       const dt = (now-lastSample)/1000;
       const d = clamp((rx-lastRX)*8/1e6/dt, 0, G1.max);

@@ -1,0 +1,93 @@
+// 前后端字段契约回归测试：
+// 后端 DTO（model/model.go）的 json tag 全部为 snake_case，而内联管理页曾以
+// PascalCase 读取这些字段（如 status.Connected），导致浏览器里全部得到
+// undefined —— 明明 /api/status 返回 connected:true，页面却显示"未连接"。
+//
+// 本测试用标准 testing 包静态扫描 app.html，禁止错误字段名再次混入，
+// 并正向断言关键 snake_case 字段确实被读取。不依赖浏览器、不启动服务。
+package web
+
+import (
+	"os"
+	"regexp"
+	"strings"
+	"testing"
+)
+
+// forbiddenFieldRead 描述一类被禁止的前端属性读取模式。
+type forbiddenFieldRead struct {
+	name    string
+	pattern *regexp.Regexp
+}
+
+// forbiddenFieldReads 汇总所有已知的"前端 PascalCase / 后端 snake_case"错位模式。
+// 与 model.WebStatus / model.PolicyViewDTO / model.RouteView 的 json tag 一一对应。
+var forbiddenFieldReads = []forbiddenFieldRead{
+	{
+		name: "WebStatus 字段",
+		pattern: regexp.MustCompile(
+			`\bstatus\.(?:Connected|Server|LocalIP|Tunnel|MTU|UptimeSec|RXBytes|TXBytes|Mode|ApplyStatus|Routes)\b`),
+	},
+	{
+		name:    "PolicyViewDTO 字段",
+		pattern: regexp.MustCompile(`\bpolicyView\.[A-Z][A-Za-z0-9_]*`),
+	},
+	{
+		name: "RouteView 字段",
+		pattern: regexp.MustCompile(
+			`\b(?:r|rule|target|route)\.(?:CIDR|Via|Origin|Deleted)\b`),
+	},
+}
+
+// requiredSnakeCaseFields 是页面必须读取的关键后端字段（防止页面被误改到完全不取数）。
+var requiredSnakeCaseFields = []string{
+	"status.connected",
+	"status.server",
+	"status.local_ip",
+	"status.tunnel",
+	"status.mtu",
+	"status.uptime_sec",
+	"status.rx_bytes",
+	"status.tx_bytes",
+	"status.mode",
+	"status.apply_status",
+	"status.routes",
+	"policyView.mode",
+	"policyView.apply_status",
+	"policyView.rules",
+	"r.cidr",
+	"r.via",
+	"r.origin",
+	"r.deleted",
+}
+
+// readAppHTML 读取go:embed 同源的页面源文件；go test 的工作目录即包目录。
+func readAppHTML(t *testing.T) string {
+	t.Helper()
+	data, err := os.ReadFile("app.html")
+	if err != nil {
+		t.Fatalf("读取 app.html 失败: %v", err)
+	}
+	return string(data)
+}
+
+// TestAppHTMLNoPascalCaseBackendFields 禁止前端以 PascalCase 读取后端 DTO 字段。
+func TestAppHTMLNoPascalCaseBackendFields(t *testing.T) {
+	html := readAppHTML(t)
+	for _, check := range forbiddenFieldReads {
+		for _, hit := range check.pattern.FindAllString(html, -1) {
+			t.Errorf("app.html 存在错误的字段读取 %q（%s）：后端 json tag 为 snake_case，此读取将得到 undefined",
+				hit, check.name)
+		}
+	}
+}
+
+// TestAppHTMLRequiredSnakeCaseFields 正向断言所有关键字段都以 snake_case 读取。
+func TestAppHTMLRequiredSnakeCaseFields(t *testing.T) {
+	html := readAppHTML(t)
+	for _, field := range requiredSnakeCaseFields {
+		if !strings.Contains(html, field) {
+			t.Errorf("app.html 未读取后端字段 %q（可能遗漏或拼写错误）", field)
+		}
+	}
+}

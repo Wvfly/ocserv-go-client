@@ -297,3 +297,230 @@ func TestApplyPlanNoWarningOnSuccess(t *testing.T) {
 		t.Fatalf("全部成功时不应有警告, 实际 %v", got)
 	}
 }
+
+// TestApplyPlanRerunAlreadyExistsAllRoutesIdempotent 连续切换策略的现场回归：
+// 网关 /32、SSH 对端 /32、例外路由、隧道路由全部报“对象已存在”时（上一轮残留），
+// ApplyPlan 必须幂等成功——不置 failed、不产生“添加失败”warning、不回滚，
+// 且全部登记进 planRoutes 供 ClearPlan 断开时统一清理。
+func TestApplyPlanRerunAlreadyExistsAllRoutesIdempotent(t *testing.T) {
+	p := &windowsPlatform{
+		devName:       "govpn0",
+		excludedGW:    net.ParseIP("10.88.36.1").To4(),
+		excludedIface: "6",
+	}
+	gbkErr, encErr := simplifiedchinese.GBK.NewEncoder().Bytes([]byte("对象已存在。"))
+	if encErr != nil {
+		t.Fatalf("构造 GBK 错误输出失败: %v", encErr)
+	}
+	var calls []string
+	p.runner = func(args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		calls = append(calls, joined)
+		if strings.Contains(joined, "add route") {
+			return gbkErr, errors.New("exit status 1")
+		}
+		return nil, nil
+	}
+	// 注入一条已建立的 SSH 会话，让对端钉住路径也覆盖到“对象已存在”。
+	p.cmdRunner = func(name string, args ...string) ([]byte, error) {
+		return []byte("TCP 192.168.1.10:51234 10.0.1.115:22 ESTABLISHED 1234\n"), nil
+	}
+
+	def := net.IPNet{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)}
+	exclude := net.IPNet{IP: net.ParseIP("10.0.0.0").To4(), Mask: net.CIDRMask(8, 32)}
+	tunnel := net.IPNet{IP: net.ParseIP("43.138.189.225").To4(), Mask: net.CIDRMask(32, 32)}
+	plan := &RoutePlan{
+		RequestedMode: ModeGlobalExcludeLAN,
+		DefaultRoute:  &model.Route{Dest: def},
+		ExcludeRoutes: []model.Route{{Dest: exclude}},
+		TunnelRoutes:  []model.Route{{Dest: tunnel}},
+	}
+	if err := p.ApplyPlan(plan); err != nil {
+		t.Fatalf("全部路由“对象已存在”应幂等成功，ApplyPlan 不应失败: %v", err)
+	}
+	// 幂等命中不得回滚：否则会把已存在的路由删掉，策略又失效。
+	for _, c := range calls {
+		if strings.Contains(c, "delete route") {
+			t.Fatalf("幂等成功不得回滚, calls=%v", calls)
+		}
+	}
+	// 网关 /32 与默认路由的“对象已存在”都是正常状态，不应产生 partial 降级警告。
+	if got := p.ApplyWarnings(); len(got) != 0 {
+		t.Fatalf("幂等成功不应产生“添加失败”警告, 实际 %v", got)
+	}
+	// 五条路由都应登记供 ClearPlan 统一清理（含幂等命中的项）。
+	want := map[string]bool{
+		"0.0.0.0/0":         false,
+		"10.88.36.1/32":     false,
+		"10.0.1.115/32":     false,
+		"10.0.0.0/8":        false,
+		"43.138.189.225/32": false,
+	}
+	routes := p.planRoutes()
+	for _, rs := range routes {
+		if _, ok := want[rs.Dest.String()]; ok {
+			want[rs.Dest.String()] = true
+		}
+	}
+	for dest, ok := range want {
+		if !ok {
+			t.Errorf("路由 %s 应登记供清理, planRoutes=%v", dest, routes)
+		}
+	}
+	if len(routes) != len(want) {
+		t.Fatalf("应登记 %d 条路由, 实际 %d: %v", len(want), len(routes), routes)
+	}
+}
+
+// TestApplyPlanExcludeRouteAlreadyExistsEnglish 英文系统“already exists”的例外路由
+// 同样按幂等成功处理——覆盖多轮切换下例外路由残留、且跨区域版本兼容。
+func TestApplyPlanExcludeRouteAlreadyExistsEnglish(t *testing.T) {
+	p := &windowsPlatform{devName: "govpn0"}
+	var calls []string
+	p.runner = func(args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		calls = append(calls, joined)
+		if strings.Contains(joined, "add route 10.0.0.0/8") {
+			return []byte("The object already exists.\r\n"), errors.New("exit status 1")
+		}
+		return nil, nil
+	}
+	p.cmdRunner = func(name string, args ...string) ([]byte, error) { return nil, nil }
+
+	exclude := net.IPNet{IP: net.ParseIP("10.0.0.0").To4(), Mask: net.CIDRMask(8, 32)}
+	plan := &RoutePlan{RequestedMode: ModeGlobalExcludeLAN, ExcludeRoutes: []model.Route{{Dest: exclude}}}
+	if err := p.ApplyPlan(plan); err != nil {
+		t.Fatalf("例外路由 already exists 应幂等成功: %v", err)
+	}
+	for _, c := range calls {
+		if strings.Contains(c, "delete route") {
+			t.Fatalf("幂等成功不得回滚, calls=%v", calls)
+		}
+	}
+	if got := p.ApplyWarnings(); len(got) != 0 {
+		t.Fatalf("幂等成功不应产生警告, 实际 %v", got)
+	}
+}
+
+// TestApplyPlanExcludeRouteRealFailureStillFails 例外路由真失败（非“对象已存在”）
+// 必须保持原语义：ApplyPlan 返回错误并全量回滚，不得被幂等容错吞掉。
+func TestApplyPlanExcludeRouteRealFailureStillFails(t *testing.T) {
+	p := &windowsPlatform{
+		devName:       "govpn0",
+		excludedGW:    net.ParseIP("10.88.36.1").To4(),
+		excludedIface: "6",
+	}
+	var calls []string
+	p.runner = func(args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		calls = append(calls, joined)
+		if strings.Contains(joined, "add route 10.0.0.0/8") {
+			return []byte("The parameter is incorrect.\r\n"), errors.New("exit status 1")
+		}
+		return nil, nil
+	}
+	p.cmdRunner = func(name string, args ...string) ([]byte, error) { return nil, nil }
+
+	def := net.IPNet{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)}
+	exclude := net.IPNet{IP: net.ParseIP("10.0.0.0").To4(), Mask: net.CIDRMask(8, 32)}
+	plan := &RoutePlan{
+		RequestedMode: ModeGlobalExcludeLAN,
+		DefaultRoute:  &model.Route{Dest: def},
+		ExcludeRoutes: []model.Route{{Dest: exclude}},
+	}
+	err := p.ApplyPlan(plan)
+	if err == nil {
+		t.Fatal("例外路由真失败应让 ApplyPlan 返回错误")
+	}
+	if !strings.Contains(err.Error(), "添加例外路由 10.0.0.0/8 失败") {
+		t.Fatalf("错误信息应指明例外路由失败, 实际 %v", err)
+	}
+	rolledBack := false
+	for _, c := range calls {
+		if strings.Contains(c, "delete route 0.0.0.0/0") {
+			rolledBack = true
+		}
+	}
+	if !rolledBack {
+		t.Fatalf("真失败仍应回滚已落地的默认路由, calls=%v", calls)
+	}
+}
+
+// TestApplyPlanTunnelRouteRealFailureStillFails 隧道路由真失败同样保持 fail + 全量回滚。
+func TestApplyPlanTunnelRouteRealFailureStillFails(t *testing.T) {
+	p := &windowsPlatform{
+		devName:       "govpn0",
+		excludedGW:    net.ParseIP("10.88.36.1").To4(),
+		excludedIface: "6",
+	}
+	var calls []string
+	p.runner = func(args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		calls = append(calls, joined)
+		if strings.Contains(joined, "add route 43.138.189.225/32") {
+			return []byte("The parameter is incorrect.\r\n"), errors.New("exit status 1")
+		}
+		return nil, nil
+	}
+	p.cmdRunner = func(name string, args ...string) ([]byte, error) { return nil, nil }
+
+	def := net.IPNet{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)}
+	tunnel := net.IPNet{IP: net.ParseIP("43.138.189.225").To4(), Mask: net.CIDRMask(32, 32)}
+	plan := &RoutePlan{
+		RequestedMode: ModeGlobalExcludeLAN,
+		DefaultRoute:  &model.Route{Dest: def},
+		TunnelRoutes:  []model.Route{{Dest: tunnel}},
+	}
+	err := p.ApplyPlan(plan)
+	if err == nil {
+		t.Fatal("隧道路由真失败应让 ApplyPlan 返回错误")
+	}
+	if !strings.Contains(err.Error(), "添加隧道路由 43.138.189.225/32 失败") {
+		t.Fatalf("错误信息应指明隧道路由失败, 实际 %v", err)
+	}
+	rolledBack := false
+	for _, c := range calls {
+		if strings.Contains(c, "delete route 0.0.0.0/0") {
+			rolledBack = true
+		}
+	}
+	if !rolledBack {
+		t.Fatalf("真失败仍应回滚已落地的默认路由, calls=%v", calls)
+	}
+}
+
+// TestApplyPlanSSHPeerRealFailureNotBlocking SSH 对端钉住真失败仍为 best-effort：
+// 仅记日志、不阻断策略、不回滚；幂等替换不改变这段语义。
+func TestApplyPlanSSHPeerRealFailureNotBlocking(t *testing.T) {
+	p := &windowsPlatform{
+		devName:       "govpn0",
+		excludedGW:    net.ParseIP("10.88.36.1").To4(),
+		excludedIface: "6",
+	}
+	var calls []string
+	p.runner = func(args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		calls = append(calls, joined)
+		if strings.Contains(joined, "add route 10.0.1.115/32") {
+			return []byte("Access is denied.\r\n"), errors.New("exit status 1")
+		}
+		return nil, nil
+	}
+	p.cmdRunner = func(name string, args ...string) ([]byte, error) {
+		return []byte("TCP 192.168.1.10:51234 10.0.1.115:22 ESTABLISHED 1234\n"), nil
+	}
+
+	def := net.IPNet{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)}
+	plan := &RoutePlan{RequestedMode: ModeGlobalExcludeLAN, DefaultRoute: &model.Route{Dest: def}}
+	if err := p.ApplyPlan(plan); err != nil {
+		t.Fatalf("SSH 对端钉住真失败不应阻断 ApplyPlan: %v", err)
+	}
+	for _, c := range calls {
+		if strings.Contains(c, "delete route") {
+			t.Fatalf("SSH 对端钉住真失败不应回滚, calls=%v", calls)
+		}
+	}
+	if got := p.ApplyWarnings(); len(got) != 0 {
+		t.Fatalf("SSH 钉住真失败仅记日志，不应产生 partial 警告, 实际 %v", got)
+	}
+}

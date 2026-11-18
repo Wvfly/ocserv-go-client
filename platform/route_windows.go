@@ -188,7 +188,9 @@ func (p *windowsPlatform) ApplyPlan(plan *RoutePlan) error {
 	if plan.DefaultRoute != nil && isDefaultIPv4Route(plan.DefaultRoute.Dest) {
 		if gw != nil && gw.To4() != nil && iface != "" {
 			gwNet := net.IPNet{IP: gw.To4(), Mask: net.CIDRMask(32, 32)}
-			if err := p.addPlanRoute(gwNet, iface, "", &added, &undo); err != nil {
+			// 幂等容错：连续切换策略时该 /32 可能已由上一轮残留，netsh 报“对象已存在”
+			// 应视为成功（登记供清理、不压 undo、不告警）；真失败仍走下方 recordWarning。
+			if err := p.addPlanRouteIdempotent(gwNet, iface, "", &added, &undo); err != nil {
 				// 网关 /32 是“额外保护”而非策略主体：加不上不应回滚已成功的默认路由、
 				// 更不应把整个策略置 failed（旧行为会让页面谎报失败，且 global 完全未生效）。
 				// 这里降级为 warning + 继续，由 policy 层经 ApplyWarner 读走并置 StatusPartial，
@@ -217,7 +219,9 @@ func (p *windowsPlatform) ApplyPlan(plan *RoutePlan) error {
 			} else {
 				for _, peer := range parseSSHPeers(string(out)) {
 					peerNet := net.IPNet{IP: peer, Mask: net.CIDRMask(32, 32)}
-					if err := p.addPlanRoute(peerNet, iface, gw.To4().String(), &added, &undo); err != nil {
+					// 幂等容错：对端 /32 钉住可能已存在，不能因“对象已存在”刷告警；
+					// 真失败仍按原语义仅记 warning、不阻断整个策略。
+					if err := p.addPlanRouteIdempotent(peerNet, iface, gw.To4().String(), &added, &undo); err != nil {
 						logger.WithStage(logger.StageTUN).Warnf("SSH 对端 %s 钉住失败: %v", peer, err)
 					}
 				}
@@ -237,7 +241,8 @@ func (p *windowsPlatform) ApplyPlan(plan *RoutePlan) error {
 		if via != "" && iface != "" {
 			targetIface = iface
 		}
-		if err := p.addPlanRoute(r.Dest, targetIface, via, &added, &undo); err != nil {
+		// 幂等容错：例外路由已存在（多轮切换残留）视为成功；真失败仍 return fail 全量回滚。
+		if err := p.addPlanRouteIdempotent(r.Dest, targetIface, via, &added, &undo); err != nil {
 			return fail(fmt.Errorf("添加例外路由 %s 失败: %w", r.Dest.String(), err))
 		}
 	}
@@ -252,7 +257,8 @@ func (p *windowsPlatform) ApplyPlan(plan *RoutePlan) error {
 		if r.Via != nil && r.Via.To4() != nil {
 			via = r.Via.To4().String()
 		}
-		if err := p.addPlanRoute(r.Dest, p.devName, via, &added, &undo); err != nil {
+		// 幂等容错：隧道路由已存在视为成功；真失败仍 return fail 全量回滚。
+		if err := p.addPlanRouteIdempotent(r.Dest, p.devName, via, &added, &undo); err != nil {
 			return fail(fmt.Errorf("添加隧道路由 %s 失败: %w", r.Dest.String(), err))
 		}
 	}

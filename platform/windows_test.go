@@ -335,7 +335,31 @@ func TestWintunTUNClosedAndOversized(t *testing.T) {
 	}
 }
 
-func TestWintunTUNReadReleasesAndPends(t *testing.T) {
+// L3 TUN 包是原子的：buffer 足够时一次返回完整包；buffer 不足时绝不拆包，
+// 而是归还环形缓冲并明确报错，避免上层把残段当独立 IP 包封帧（服务端会踢线）。
+func TestWintunTUNReadReleasesWholePacket(t *testing.T) {
+	origRecv, origRel := wintunReceivePacket, wintunReleaseReceivePacket
+	defer func() { wintunReceivePacket, wintunReleaseReceivePacket = origRecv, origRel }()
+	released := 0
+	packet := []byte{0x45, 0x00, 0x00, 0x08, 1, 2, 3, 4}
+	wintunReceivePacket = func(wintun.Session) ([]byte, error) { return packet, nil }
+	wintunReleaseReceivePacket = func(wintun.Session, []byte) { released++ }
+
+	tun := &wintunTUN{name: "govpn0"}
+	buf := make([]byte, 64)
+	n, err := tun.Read(buf)
+	if err != nil {
+		t.Fatalf("正常读失败: %v", err)
+	}
+	if n != len(packet) || !reflect.DeepEqual(buf[:n], packet) {
+		t.Fatalf("应一次返回完整 IP 包，got n=%d buf=%v want=%v", n, buf[:n], packet)
+	}
+	if released != 1 {
+		t.Fatalf("必须恰好 ReleaseReceivePacket 一次，实际 %d", released)
+	}
+}
+
+func TestWintunTUNReadRejectsUndersizedBuffer(t *testing.T) {
 	origRecv, origRel := wintunReceivePacket, wintunReleaseReceivePacket
 	defer func() { wintunReceivePacket, wintunReleaseReceivePacket = origRecv, origRel }()
 	released := 0
@@ -345,19 +369,15 @@ func TestWintunTUNReadReleasesAndPends(t *testing.T) {
 
 	tun := &wintunTUN{name: "govpn0"}
 	buf := make([]byte, 2)
-	var total []byte
-	for i := 0; i < 3; i++ {
-		n, err := tun.Read(buf)
-		if err != nil {
-			t.Fatalf("第 %d 次 Read 失败: %v", i+1, err)
-		}
-		total = append(total, buf[:n]...)
+	n, err := tun.Read(buf)
+	if n != 0 {
+		t.Fatalf("buffer 不足时不得返回残段，实际 n=%d", n)
 	}
-	if !reflect.DeepEqual(total, packet) {
-		t.Fatalf("分包读取应还原完整 IP 包，got=%v want=%v", total, packet)
+	if !errors.Is(err, ErrTunnelSetup) {
+		t.Fatalf("buffer 不足应返回 ErrTunnelSetup，实际: %v", err)
 	}
 	if released != 1 {
-		t.Fatalf("整包拷出后必须恰好 ReleaseReceivePacket 一次，实际 %d", released)
+		t.Fatalf("拒绝拆包时也必须 ReleaseReceivePacket 一次，实际 %d", released)
 	}
 }
 

@@ -13,6 +13,18 @@ import (
 	"github.com/govpn/ocserv-go-client/platform"
 )
 
+// maxIPPacketSize 是上行读 TUN 的 buffer 大小：IP 包是原子的，必须一次读完。
+//
+// IPv4 Total Length 为 16 位，单包上限 65535 字节；CSTP 帧的 payload 长度字段
+// 同为 16 位（cstp.MaxPayload = 65535），二者恰好一致。按此值分配 buffer 既能
+// 容纳任意合法 IP 包，也保证该包能装进单个 CSTP 数据帧。
+//
+// 绝不能按隧道 MTU（如 1472）分配：wintun 等 L3 TUN 一次 Read 返回的是完整 IP 包，
+// buffer 过小会把一个包截成两段并各自封帧，服务端把第一段写入 TUN 时因 IP 头声明的
+// Total Length 大于实际负载而报 "Invalid argument"，第二段则被判为 "error parsing
+// CSTP data" 并踢线（真实事故：切 global 后流量走隧道即断，tunnel_only 正常）。
+const maxIPPacketSize = cstp.MaxPayload
+
 // Forwarder 负责 TUN 与隧道之间的双向帧转发与 DPD 心跳。
 type Forwarder struct {
 	tun     platform.TUNDevice
@@ -109,8 +121,9 @@ func (f *Forwarder) Run(ctx context.Context) error {
 }
 
 // uploop：TUN → 隧道数据通道。TUN 读到的都是完整 IP 包，一律封装为 PktData 数据帧。
+// buffer 按 maxIPPacketSize 而非 MTU 分配，保证一个 IP 包恰好对应一个数据帧（详见常量注释）。
 func (f *Forwarder) uploop(ctx context.Context, fatal func(error)) {
-	buf := make([]byte, f.data.MTU())
+	buf := make([]byte, maxIPPacketSize)
 	for {
 		if ctx.Err() != nil {
 			return

@@ -25,7 +25,6 @@ type wintunTUN struct {
 	mtu     int
 	closed  atomic.Bool
 	once    sync.Once
-	pending []byte // 当 Read 的 p 小于整包时缓存尚未读出的剩余字节（单 goroutine 读，无需锁）
 }
 
 // 注入点：把第三方调用收敛为包级函数变量，便于离线单测且不触碰真实 DLL。
@@ -59,7 +58,8 @@ func newWintunTUN(name string, adapter *wintun.Adapter, session wintun.Session, 
 func (t *wintunTUN) Name() string { return t.name }
 
 // Read 取一个完整 IP 包写入 p；无包时阻塞在 wintun 读事件上，closed 后返回 io.EOF。
-// 关键点：无论 p 是否足够大，都必须 ReleaseReceivePacket 归还环形缓冲，否则会丢包。
+// 关键点一：L3 TUN 的 pkt 就是一个完整 IP 包，必须整体交付，绝不拆成两段返回；
+// 关键点二：无论成功还是拒绝，都必须 ReleaseReceivePacket 归还环形缓冲，否则会丢包。
 func (t *wintunTUN) Read(p []byte) (n int, err error) {
 	defer recoverWintunPanic(&err)
 	if len(p) == 0 {
@@ -69,18 +69,19 @@ func (t *wintunTUN) Read(p []byte) (n int, err error) {
 		if t.closed.Load() {
 			return 0, io.EOF
 		}
-		if len(t.pending) > 0 {
-			n = copy(p, t.pending)
-			t.pending = t.pending[n:]
-			return n, nil
-		}
 		pkt, recvErr := wintunReceivePacket(t.session)
 		if recvErr == nil {
-			n = copy(p, pkt)
-			if n < len(pkt) {
-				// 缓存剩余字节，下一轮 Read 先消费；整包已拷出后可安全归还缓冲。
-				t.pending = append(t.pending[:0], pkt[n:]...)
+			// TUN 包是原子的：buffer 不足时若分两次返回，上层会把两段各自封成
+			// 数据帧——第一段 IP 头声明长度大于实际负载，第二段根本不是合法 IP 包，
+			// 服务端两处都会报错并踢线。这里 Fail fast：归还缓冲后明确报错，
+			// 让配置问题第一时间暴露。调用方 forwarder 的上行 buffer 已按 IP 包
+			// 上限分配，正常路径不会走到这里。
+			if len(p) < len(pkt) {
+				wintunReleaseReceivePacket(t.session, pkt)
+				return 0, fmt.Errorf("%w: TUN 读 buffer(%d) 小于完整 IP 包(%d)，拒绝拆包",
+					ErrTunnelSetup, len(p), len(pkt))
 			}
+			n = copy(p, pkt)
 			wintunReleaseReceivePacket(t.session, pkt)
 			return n, nil
 		}

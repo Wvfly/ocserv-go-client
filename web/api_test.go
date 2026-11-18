@@ -1,0 +1,264 @@
+// T04 Web API 单测：用 fake StateProvider/Controller 覆盖 §3.2 端点表与统一 envelope。
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/govpn/ocserv-go-client/config"
+	"github.com/govpn/ocserv-go-client/model"
+)
+
+// ---- fake：由 T05 的 Session / PolicyManager 在真实环境实现 ----
+
+type fakeState struct {
+	status model.WebStatus
+	policy model.PolicyViewDTO
+}
+
+func (f *fakeState) Snapshot() model.WebStatus   { return f.status }
+func (f *fakeState) Policy() model.PolicyViewDTO { return f.policy }
+
+type applyCall struct {
+	mode      string
+	confirmed bool
+}
+
+type fakeController struct {
+	applies []applyCall
+	added   []string
+	deleted []string
+	result  model.ApplyResultDTO
+}
+
+func (f *fakeController) ApplyPolicy(ctx context.Context, mode string, sshConfirmed bool) model.ApplyResultDTO {
+	f.applies = append(f.applies, applyCall{mode: mode, confirmed: sshConfirmed})
+	if f.result.Status != "" {
+		return f.result
+	}
+	return model.ApplyResultDTO{Status: "applied", Message: "ok"}
+}
+
+func (f *fakeController) AddRoute(ctx context.Context, cidr string) model.ApplyResultDTO {
+	f.added = append(f.added, cidr)
+	return model.ApplyResultDTO{Status: "applied", Message: "added " + cidr}
+}
+
+func (f *fakeController) DelRoute(ctx context.Context, cidr string) model.ApplyResultDTO {
+	f.deleted = append(f.deleted, cidr)
+	return model.ApplyResultDTO{Status: "applied", Message: "deleted " + cidr}
+}
+
+func newTestServer(t *testing.T, token string) (*Server, *fakeState, *fakeController) {
+	t.Helper()
+	st := &fakeState{
+		status: model.WebStatus{
+			Connected: true, Server: "vpn.example.com:443", LocalIP: "172.25.4.15",
+			Tunnel: "cstp", MTU: 1406, UptimeSec: 120, RXBytes: 4096, TXBytes: 1024,
+			Mode: ModeTunnelOnly, ApplyStatus: "applied",
+			Routes: []model.RouteView{{CIDR: "10.10.5.0/24", Via: "tun", Origin: "server"}},
+		},
+		policy: model.PolicyViewDTO{
+			Mode: ModeTunnelOnly, ApplyStatus: "applied",
+			Rules: []model.RouteView{{CIDR: "10.10.5.0/24", Via: "tun", Origin: "server"}},
+		},
+	}
+	ctl := &fakeController{}
+	srv, err := New(config.WebConfig{Listen: "127.0.0.1", Port: 8300, Token: token}, st, ctl)
+	if err != nil {
+		t.Fatalf("New() 失败: %v", err)
+	}
+	return srv, st, ctl
+}
+
+func doRequest(t *testing.T, h http.Handler, method, path, body, token string) *httptest.ResponseRecorder {
+	t.Helper()
+	var reader *strings.Reader
+	if body == "" {
+		reader = strings.NewReader("")
+	} else {
+		reader = strings.NewReader(body)
+	}
+	req := httptest.NewRequest(method, path, reader)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+// decodeEnvelope 读取并校验统一信封格式。
+func decodeEnvelope(t *testing.T, rec *httptest.ResponseRecorder) model.APIEnvelope {
+	t.Helper()
+	var env model.APIEnvelope
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("响应不是合法 JSON envelope: %q, err=%v", rec.Body.String(), err)
+	}
+	return env
+}
+
+// TestIndexEmbeddedAndNoMockData 验证 go:embed 页面可访问且原型模拟数据已清除。
+func TestIndexEmbeddedAndNoMockData(t *testing.T) {
+	srv, _, _ := newTestServer(t, "")
+	rec := doRequest(t, srv.Handler(), http.MethodGet, "/", "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / = %d", rec.Code)
+	}
+	if !strings.Contains(rec.Header().Get("Content-Type"), "text/html") {
+		t.Errorf("Content-Type = %q", rec.Header().Get("Content-Type"))
+	}
+	body := rec.Body.String()
+	for _, want := range []string{"路由策略", "/api/status", "govpn"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("页面缺少 %q", want)
+		}
+	}
+	for _, mock := range []string{"vpn.example.com", "172.25.4.15", "02:14:37", "12.4 MB", "Math.random"} {
+		if strings.Contains(body, mock) {
+			t.Errorf("页面仍残留原型模拟数据 %q", mock)
+		}
+	}
+}
+
+// TestAuthAndStatusEnvelope 验证探测端点、状态/策略端点与 code=0 信封。
+func TestAuthAndStatusEnvelope(t *testing.T) {
+	srv, _, _ := newTestServer(t, "")
+	rec := doRequest(t, srv.Handler(), http.MethodGet, "/api/auth", "", "")
+	if env := decodeEnvelope(t, rec); env.Code != 0 || env.Data == nil {
+		t.Fatalf("/api/auth = %+v", env)
+	}
+
+	rec = doRequest(t, srv.Handler(), http.MethodGet, "/api/status", "", "")
+	env := decodeEnvelope(t, rec)
+	if rec.Code != http.StatusOK || env.Code != 0 {
+		t.Fatalf("/api/status = %d, %+v", rec.Code, env)
+	}
+	data, _ := json.Marshal(env.Data)
+	if !strings.Contains(string(data), `"local_ip":"172.25.4.15"`) {
+		t.Errorf("WebStatus JSON 字段不符: %s", data)
+	}
+
+	rec = doRequest(t, srv.Handler(), http.MethodGet, "/api/routes", "", "")
+	env = decodeEnvelope(t, rec)
+	if rec.Code != http.StatusOK || env.Code != 0 {
+		t.Fatalf("/api/routes = %d, %+v", rec.Code, env)
+	}
+}
+
+// TestPolicyEndpoints 验证策略切换校验（未知 mode、global 二次确认）与 Controller 调用。
+func TestPolicyEndpoints(t *testing.T) {
+	srv, _, ctl := newTestServer(t, "")
+	tests := []struct {
+		name     string
+		body     string
+		want     int
+		wantMode string
+	}{
+		{name: "tunnel_only", body: `{"mode":"tunnel_only","sshConfirmed":false}`, want: 200, wantMode: ModeTunnelOnly},
+		{name: "custom uppercase", body: `{"mode":"CUSTOM"}`, want: 200, wantMode: ModeCustom},
+		{name: "global without confirmation", body: `{"mode":"global"}`, want: 400},
+		{name: "global with confirmation", body: `{"mode":"global","sshConfirmed":true}`, want: 200, wantMode: ModeGlobal},
+		{name: "unknown mode", body: `{"mode":"magic"}`, want: 400},
+		{name: "bad json", body: `{oops`, want: 400},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := doRequest(t, srv.Handler(), http.MethodPost, "/api/policy", tt.body, "")
+			if rec.Code != tt.want {
+				t.Fatalf("POST /api/policy = %d, body=%s", rec.Code, rec.Body.String())
+			}
+			env := decodeEnvelope(t, rec)
+			if tt.want == 200 && env.Code != 0 {
+				t.Errorf("成功响应 code 应为 0: %+v", env)
+			}
+			if tt.want == 400 && env.Code == 0 {
+				t.Error("失败响应 code 应非 0")
+			}
+		})
+	}
+	if len(ctl.applies) != 3 {
+		t.Fatalf("Controller.ApplyPolicy 应被调用 3 次, 实际 %d", len(ctl.applies))
+	}
+	if ctl.applies[2].mode != ModeGlobal || !ctl.applies[2].confirmed {
+		t.Errorf("global 调用参数异常: %+v", ctl.applies[2])
+	}
+}
+
+// TestRouteEndpoints 验证 CIDR 规范化、0.0.0.0/0 拦截、URL 转义删除。
+func TestRouteEndpoints(t *testing.T) {
+	srv, _, ctl := newTestServer(t, "")
+	rec := doRequest(t, srv.Handler(), http.MethodPost, "/api/routes", `{"cidr":"10.20.5.1/24"}`, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST 合法 CIDR = %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(ctl.added) != 1 || ctl.added[0] != "10.20.5.0/24" {
+		t.Errorf("CIDR 未规范化: %+v", ctl.added)
+	}
+
+	for _, bad := range []string{`{"cidr":"0.0.0.0/0"}`, `{"cidr":"not-a-cidr"}`, `{"cidr":"::/0"}`, `{"cidr":""}`} {
+		rec = doRequest(t, srv.Handler(), http.MethodPost, "/api/routes", bad, "")
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("POST %s 应 400, 实际 %d", bad, rec.Code)
+		}
+		if env := decodeEnvelope(t, rec); env.Code == 0 || env.Message == "" {
+			t.Errorf("错误信封异常: %+v", env)
+		}
+	}
+
+	escaped := url.PathEscape("10.20.5.0/24")
+	rec = doRequest(t, srv.Handler(), http.MethodDelete, "/api/routes/"+escaped, "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("DELETE = %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(ctl.deleted) != 1 || ctl.deleted[0] != "10.20.5.0/24" {
+		t.Errorf("DelRoute 参数异常: %+v", ctl.deleted)
+	}
+	rec = doRequest(t, srv.Handler(), http.MethodDelete, "/api/routes/0.0.0.0%2F0", "", "")
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("默认路由删除应被拦截, 实际 %d", rec.Code)
+	}
+}
+
+// TestApplyAndLoginEndpoints 验证 /api/apply、登录/登出端点。
+func TestApplyAndLoginEndpoints(t *testing.T) {
+	srv, _, ctl := newTestServer(t, "")
+	rec := doRequest(t, srv.Handler(), http.MethodPost, "/api/apply", "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/apply = %d", rec.Code)
+	}
+	if len(ctl.applies) != 1 || ctl.applies[0].mode != ModeTunnelOnly {
+		t.Errorf("apply 应以当前策略重新应用: %+v", ctl.applies)
+	}
+
+	// 未启用 token 时 login 直接返回 enabled:false；logout 清 Cookie。
+	rec = doRequest(t, srv.Handler(), http.MethodPost, "/api/login", `{"token":"x"}`, "")
+	if rec.Code != http.StatusOK {
+		t.Errorf("login = %d", rec.Code)
+	}
+	rec = doRequest(t, srv.Handler(), http.MethodPost, "/api/logout", "", "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Set-Cookie"), "Max-Age=0") {
+		t.Errorf("logout 应清除 Cookie: %d %q", rec.Code, rec.Header().Get("Set-Cookie"))
+	}
+}
+
+// TestMethodGuards 验证错误方法返回 405 envelope，不 panic。
+func TestMethodGuards(t *testing.T) {
+	srv, _, _ := newTestServer(t, "")
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodPost, "/api/status"},
+		{http.MethodGet, "/api/policy"},
+		{http.MethodPut, "/api/routes"},
+		{http.MethodGet, "/api/login"},
+	} {
+		rec := doRequest(t, srv.Handler(), tc.method, tc.path, "", "")
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Errorf("%s %s = %d, 期望 405", tc.method, tc.path, rec.Code)
+		}
+	}
+}

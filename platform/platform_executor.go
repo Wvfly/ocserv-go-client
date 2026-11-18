@@ -1,0 +1,42 @@
+// Package platform —— 可选扩展能力接口（无 build tag）。
+//
+// 本文件只定义接口与能力描述，不含任何平台相关实现（平台代码只放 *_goos.go）。
+// 主 Platform 接口保持不变；linux.go / windows.go 在 T02 额外实现 PlatformExecutor，
+// policy.Manager 通过类型断言获取，未实现则安全降级——这是 209 测试零回退的根本保证。
+package platform
+
+// PlatformCapability 描述当前平台对策略路由能力的上报。
+// 由 PlatformExecutor.Capability() 返回，供 PolicyManager 决定热切换或降级重连，
+// 并供 Web 页面标注能力差异（Windows 无源选路 → 提示 SSH 回包无法完全保护）。
+type PlatformCapability struct {
+	// SourceBasedRouting 表示支持按源选路（Linux ip rule + 独立 table = true）。
+	SourceBasedRouting bool
+	// CanHotSwitchGlobal 表示 global 类策略可运行时热切换而不重连 CSTP 会话。
+	CanHotSwitchGlobal bool
+	// Note 是面向日志/页面的补充说明（如降级原因），不得包含 token/密码。
+	Note string
+}
+
+// PlatformExecutor 是主 Platform 接口之外的**可选**能力接口。
+// 不修改主接口、不改变 session.Connect 调用顺序、不触碰现有 mock。
+// 实现方需保证 ApplyPlan 采用“先加后删 + undo 栈”的原子语义；
+// ClearPlan 幂等（可与 Restore 配合）；Capability 返回静态能力快照。
+type PlatformExecutor interface {
+	// ApplyPlan 原子应用路由计划：先加新 rule/table/routes，校验后再删旧项。
+	ApplyPlan(plan *RoutePlan) error
+	// ClearPlan 清理由 ApplyPlan 添加的 rule/table/routes；重复调用无副作用。
+	ClearPlan() error
+	// Capability 上报平台能力，供策略层决定 global 类是热切换还是降级重连。
+	Capability() PlatformCapability
+}
+
+// AsExecutor 从主 Platform 值上安全获取可选能力接口。
+// 未实现时返回 (nil, false)，调用方应降级到 v1.7 的逐条 AddRoutes 路径，
+// 不得因缺少该接口而拒绝连接。
+func AsExecutor(pf any) (PlatformExecutor, bool) {
+	if pf == nil {
+		return nil, false
+	}
+	exec, ok := pf.(PlatformExecutor)
+	return exec, ok
+}

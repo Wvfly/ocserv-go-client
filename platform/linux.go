@@ -12,6 +12,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/songgao/water"
@@ -42,6 +43,17 @@ type linuxPlatform struct {
 	dnsBackup  []byte
 	dnsSaved   bool
 	dnsApplied bool
+
+	// ---- T02 策略路由执行状态（由 route_linux.go 的方法使用）----
+	// routeMu 串行 ApplyPlan / ClearPlan，避免 Web 与断开流程竞态。
+	routeMu sync.Mutex
+	// routeCtx 是上层注入的连接上下文；零值字段在 ApplyPlan 时 best-effort 自动发现。
+	routeCtx RouteContext
+	// policyOps 是 rule 操作与上下文发现的注入点，默认 netlinkPolicyOps{}。
+	policyOps policyOps
+	// routeState 是当前已落地的策略路由资源，orphaned 是清理失败保留的旧资源。
+	routeState *routeExecutionState
+	orphaned   []*routeExecutionState
 }
 
 // newPlatform 由 platform.go 的 New() 经 build tag 调用。
@@ -184,6 +196,18 @@ func (p *linuxPlatform) AddRoutes(dev TUNDevice, routes []model.Route) error {
 		// 拷贝 Dest 到局部变量：go1.21 的 range 变量复用，直接 &r.Dest 会让所有
 		// 路由共用同一地址并指向最后一次迭代值。
 		dst := r.Dest
+
+		// H1 前置防护（最高优先级 P0）：服务端误下发的裸 0.0.0.0/0 绝不进主表。
+		// 主表默认路由一旦指向隧道会劫持 SSH 回包（v1.6 红线）；global 类的默认
+		// 路由只能由策略路由路径放进独立 table 101（见 route_linux.go ApplyPlan）。
+		// 这里统一 Warn + 跳过，不调用 RouteAdd、不记入 addedRoute、不返回错误，
+		// 保证旧调用方（session 的 v1.7 AddRoutes 路径）行为不中断。
+		if IsDefaultRouteV4(&model.Route{Dest: dst}) {
+			logger.WithStage(logger.StageTUN).Warnf(
+				"拒绝将默认路由 %s 加入主表（保护 SSH）；如全局代理请用 --route-mode global 策略路由", dst.String())
+			continue
+		}
+
 		route := &netlink.Route{LinkIndex: link.Attrs().Index, Dst: &dst}
 		if r.Via != nil && r.Via.To4() != nil {
 			route.Gw = r.Via

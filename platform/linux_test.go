@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -317,5 +318,266 @@ func TestLinkOpsFallback(t *testing.T) {
 	p := &linuxPlatform{}
 	if p.linkOps() == nil {
 		t.Fatal("未注入 ops 时应回退到 netlinkOps，不应为 nil")
+	}
+}
+
+// ---------- T02/H1：裸默认路由绝不进主表 ----------
+
+// TestAddRoutesBlocksDefaultRoute 守护 H1 最高优先级补丁：
+// 服务端误下发 0.0.0.0/0 时 AddRoutes 必须 Warn + 跳过，不调用 RouteAdd、
+// 不登记 addedRoute（Restore 也不会碰主表默认路由），其它具体网段照常添加。
+func TestAddRoutesBlocksDefaultRoute(t *testing.T) {
+	var addedDsts []string
+	fake := &fakeLinkOperator{
+		link: newFakeLink(net.FlagUp),
+		routeFn: func(r *netlink.Route) error {
+			if r.Dst != nil {
+				addedDsts = append(addedDsts, r.Dst.String())
+			}
+			return nil
+		},
+	}
+	p := &linuxPlatform{ops: fake, devName: "govpn0"}
+	routes := []model.Route{
+		{Dest: net.IPNet{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)}}, // 0.0.0.0/0
+		{Dest: net.IPNet{IP: net.ParseIP("172.25.0.0").To4(), Mask: net.CIDRMask(16, 32)}},
+		{Dest: net.IPNet{IP: net.ParseIP("10.0.0.0").To4(), Mask: net.CIDRMask(8, 32)}},
+	}
+
+	if err := p.AddRoutes(&fakeTUN{name: "govpn0"}, routes); err != nil {
+		t.Fatalf("H1 拦截不应中断 AddRoutes: %v", err)
+	}
+	if got := fake.countCall("RouteAdd"); got != 2 {
+		t.Fatalf("默认路由不得调用 RouteAdd，期望 2 次具体网段添加，实际 %d 次；added=%v", got, addedDsts)
+	}
+	for _, dst := range addedDsts {
+		if dst == "0.0.0.0/0" {
+			t.Fatalf("默认路由被写入主表: %v", addedDsts)
+		}
+	}
+	for _, r := range p.addedRoute {
+		if r.Dst != nil && r.Dst.String() == "0.0.0.0/0" {
+			t.Fatal("默认路由不得登记到 addedRoute（Restore 会误删主表默认路由）")
+		}
+	}
+	if len(p.addedRoute) != 2 {
+		t.Fatalf("仅具体网段应登记，实际 %d 条", len(p.addedRoute))
+	}
+}
+
+// TestAddRoutesBlocksOnlyDefault 验证仅含默认路由的输入完全不触发 RouteAdd，且不 panic。
+func TestAddRoutesBlocksOnlyDefault(t *testing.T) {
+	fake := &fakeLinkOperator{link: newFakeLink(net.FlagUp)}
+	p := &linuxPlatform{ops: fake, devName: "govpn0"}
+	routes := []model.Route{
+		{Dest: net.IPNet{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)}},
+		{Dest: net.IPNet{IP: net.ParseIP("0.0.0.0").To4(), Mask: net.CIDRMask(0, 32)}, Via: net.ParseIP("192.168.146.2").To4()},
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("H1 拦截路径发生 panic: %v", r)
+		}
+	}()
+	if err := p.AddRoutes(&fakeTUN{name: "govpn0"}, routes); err != nil {
+		t.Fatalf("AddRoutes 失败: %v", err)
+	}
+	if fake.countCall("RouteAdd") != 0 {
+		t.Fatalf("全部为默认路由时不应调用 RouteAdd，实际 %d 次", fake.countCall("RouteAdd"))
+	}
+	if len(p.addedRoute) != 0 {
+		t.Fatalf("不应登记任何默认路由, 实际 %d 条", len(p.addedRoute))
+	}
+}
+
+// ---------- T02/Linux 策略路由：fake netlink 验证先加后删与回滚 ----------
+
+type fakePolicyOps struct {
+	ruleAddErr error
+	ruleDelErr error
+	ctxIP      net.IP
+	ctxGW      net.IP
+	ctxErr     error
+	calls      []string
+}
+
+func (f *fakePolicyOps) RuleAdd(rule *netlink.Rule) error {
+	f.calls = append(f.calls, "RuleAdd:"+rule.String())
+	return f.ruleAddErr
+}
+
+func (f *fakePolicyOps) RuleDel(rule *netlink.Rule) error {
+	f.calls = append(f.calls, "RuleDel:"+rule.String())
+	return f.ruleDelErr
+}
+
+func (f *fakePolicyOps) DiscoverContext() (net.IP, net.IP, error) {
+	f.calls = append(f.calls, "DiscoverContext")
+	return f.ctxIP, f.ctxGW, f.ctxErr
+}
+
+func linuxGlobalPlan() *RoutePlan {
+	defaultDst := net.IPNet{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)}
+	split := net.IPNet{IP: net.ParseIP("10.10.5.0").To4(), Mask: net.CIDRMask(24, 32)}
+	return &RoutePlan{
+		UsePolicyRouting:  true,
+		RequestedMode:     ModeGlobal,
+		PolicyTableRoutes: []model.Route{{Dest: defaultDst}, {Dest: split}},
+	}
+}
+
+// TestApplyPlanPolicyRoutingOrder 验证 rule/table 添加顺序与优先级、table 编号正确。
+func TestApplyPlanPolicyRoutingOrder(t *testing.T) {
+	fakeLink := &fakeLinkOperator{link: newFakeLink(net.FlagUp)}
+	pol := &fakePolicyOps{
+		ctxIP: net.ParseIP("192.168.146.30").To4(),
+		ctxGW: net.ParseIP("192.168.146.2").To4(),
+	}
+	p := &linuxPlatform{
+		ops:       fakeLink,
+		policyOps: pol,
+		devName:   "govpn0",
+		routeCtx: RouteContext{
+			TunIP:    net.ParseIP("172.25.4.15").To4(),
+			PhysIP:   pol.ctxIP,
+			PhysGW:   pol.ctxGW,
+			ServerIP: net.ParseIP("203.0.113.9").To4(),
+		},
+	}
+	if err := p.ApplyPlan(linuxGlobalPlan()); err != nil {
+		t.Fatalf("ApplyPlan 失败: %v", err)
+	}
+
+	// 两条 rule 先于任何 table 路由；物理 rule 优先级 100，隧道 rule 101。
+	if len(pol.calls) < 2 || !strings.HasPrefix(pol.calls[0], "RuleAdd:") || !strings.HasPrefix(pol.calls[1], "RuleAdd:") {
+		t.Fatalf("应先加 rule，实际调用: %v", pol.calls)
+	}
+	// netlink.Rule.String() 格式为 "ip rule <priority>: from <src>/32 to all table <table>"。
+	if !strings.Contains(pol.calls[0], "ip rule 100:") || !strings.Contains(pol.calls[0], "table 100") {
+		t.Errorf("物理 rule 应为 priority 100 / table 100: %s", pol.calls[0])
+	}
+	if !strings.Contains(pol.calls[1], "ip rule 101:") || !strings.Contains(pol.calls[1], "table 101") {
+		t.Errorf("隧道 rule 应为 priority 101 / table 101: %s", pol.calls[1])
+	}
+	if fakeLink.countCall("RouteAdd") != 4 {
+		t.Errorf("期望 4 条路由（table100 默认 / server32 / table101 默认+split），实际 %d", fakeLink.countCall("RouteAdd"))
+	}
+	if len(p.routeState.rules) != 2 || len(p.routeState.routes) != 4 {
+		t.Errorf("状态登记异常: rules=%d routes=%d", len(p.routeState.rules), len(p.routeState.routes))
+	}
+	if cap := p.Capability(); !cap.SourceBasedRouting || !cap.CanHotSwitchGlobal {
+		t.Errorf("Linux Capability 上报错误: %+v", cap)
+	}
+}
+
+// TestApplyPlanRollbackOnFailure 验证任一步失败后 undo 栈逆序回滚，不留半残资源。
+func TestApplyPlanRollbackOnFailure(t *testing.T) {
+	fakeLink := &fakeLinkOperator{link: newFakeLink(net.FlagUp)}
+	pol := &fakePolicyOps{
+		ruleAddErr: errors.New("operation not permitted"),
+		ctxIP:      net.ParseIP("192.168.146.30").To4(),
+		ctxGW:      net.ParseIP("192.168.146.2").To4(),
+	}
+	p := &linuxPlatform{
+		ops:       fakeLink,
+		policyOps: pol,
+		devName:   "govpn0",
+		routeCtx:  RouteContext{TunIP: net.ParseIP("172.25.4.15").To4()},
+	}
+	err := p.ApplyPlan(linuxGlobalPlan())
+	if err == nil {
+		t.Fatal("RuleAdd 失败时 ApplyPlan 应返回错误")
+	}
+	if p.routeState != nil {
+		t.Fatal("失败后不应保留 routeState")
+	}
+	if fakeLink.countCall("RouteAdd") != 0 {
+		t.Fatalf("rule 失败后不应继续添加路由，实际 %d 次", fakeLink.countCall("RouteAdd"))
+	}
+}
+
+// TestApplyPlanSwitchAddsNewBeforeDeletingOld 验证热切换“先加后删”。
+func TestApplyPlanSwitchAddsNewBeforeDeletingOld(t *testing.T) {
+	fakeLink := &fakeLinkOperator{link: newFakeLink(net.FlagUp)}
+	pol := &fakePolicyOps{ctxIP: net.ParseIP("192.168.146.30").To4(), ctxGW: net.ParseIP("192.168.146.2").To4()}
+	p := &linuxPlatform{
+		ops:       fakeLink,
+		policyOps: pol,
+		devName:   "govpn0",
+		routeCtx:  RouteContext{TunIP: net.ParseIP("172.25.4.15").To4(), PhysIP: pol.ctxIP, PhysGW: pol.ctxGW},
+	}
+	if err := p.ApplyPlan(linuxGlobalPlan()); err != nil {
+		t.Fatalf("首次应用失败: %v", err)
+	}
+	fakeLink.calls = nil
+	pol.calls = nil
+
+	customPlan := &RoutePlan{
+		RequestedMode: ModeCustom,
+		TunnelRoutes: []model.Route{{
+			Dest: net.IPNet{IP: net.ParseIP("10.99.0.0").To4(), Mask: net.CIDRMask(16, 32)},
+		}},
+	}
+	if err := p.ApplyPlan(customPlan); err != nil {
+		t.Fatalf("切换失败: %v", err)
+	}
+	addIdx, delIdx := -1, -1
+	for i, c := range fakeLink.calls {
+		if c == "RouteAdd" && addIdx < 0 {
+			addIdx = i
+		}
+		if c == "RouteDel" && delIdx < 0 {
+			delIdx = i
+		}
+	}
+	if addIdx < 0 || delIdx < 0 || addIdx > delIdx {
+		t.Fatalf("热切换应先加后删, calls=%v", fakeLink.calls)
+	}
+	if got := len(pol.calls); got != 2 {
+		t.Errorf("旧策略的 rule 应被清理（2 次 RuleDel），实际调用: %v", pol.calls)
+	}
+}
+
+// TestClearPlanIdempotent 验证 ClearPlan 幂等且逆序删除 rule/table/routes。
+func TestClearPlanIdempotent(t *testing.T) {
+	fakeLink := &fakeLinkOperator{link: newFakeLink(net.FlagUp)}
+	pol := &fakePolicyOps{ctxIP: net.ParseIP("192.168.146.30").To4(), ctxGW: net.ParseIP("192.168.146.2").To4()}
+	p := &linuxPlatform{
+		ops:       fakeLink,
+		policyOps: pol,
+		devName:   "govpn0",
+		routeCtx:  RouteContext{TunIP: net.ParseIP("172.25.4.15").To4(), PhysIP: pol.ctxIP, PhysGW: pol.ctxGW},
+	}
+	if err := p.ApplyPlan(linuxGlobalPlan()); err != nil {
+		t.Fatalf("ApplyPlan 失败: %v", err)
+	}
+	if err := p.ClearPlan(); err != nil {
+		t.Fatalf("第一次 ClearPlan 失败: %v", err)
+	}
+	ruleDel, routeDel := 0, 0
+	for _, c := range pol.calls {
+		if strings.HasPrefix(c, "RuleDel:") {
+			ruleDel++
+		}
+	}
+	routeDel = fakeLink.countCall("RouteDel")
+	if ruleDel != 2 || routeDel != 3 {
+		t.Errorf("应逆序删除 2 条 rule / 3 条路由（table100 默认 + table101 默认/split）, 实际 rule=%d route=%d", ruleDel, routeDel)
+	}
+	fakeLink.calls = nil
+	pol.calls = nil
+	if err := p.ClearPlan(); err != nil {
+		t.Fatalf("第二次 ClearPlan 应幂等成功: %v", err)
+	}
+	if fakeLink.countCall("RouteDel") != 0 || len(pol.calls) != 0 {
+		t.Error("幂等 ClearPlan 不应重复删除")
+	}
+}
+
+// TestApplyPlanRejectsNonGlobalPolicyRouting 验证非 global 策略不得滥用策略路由（红线）。
+func TestApplyPlanRejectsNonGlobalPolicyRouting(t *testing.T) {
+	p := &linuxPlatform{}
+	plan := &RoutePlan{UsePolicyRouting: true, RequestedMode: ModeCustom}
+	if err := p.ApplyPlan(plan); err == nil {
+		t.Fatal("非 global 策略启用策略路由应被拒绝")
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/govpn/ocserv-go-client/config"
+	"github.com/govpn/ocserv-go-client/daemon"
 )
 
 // stubTerminal 注入终端相关依赖，返回还原函数。涉及包级变量，测试不可并行。
@@ -251,5 +252,118 @@ func TestPasswordFlagsRegistered(t *testing.T) {
 	passwordFlag := connectCmd.Flags().Lookup("password")
 	if !strings.Contains(passwordFlag.Usage, "不安全") {
 		t.Errorf("--password help 应标注不安全，实际: %q", passwordFlag.Usage)
+	}
+}
+
+// ---------- T03：daemon / Web / 路由策略 flag 与 token 注入 ----------
+
+// TestDaemonAndWebFlagsRegistered 锁定 flag 注册与 -D/-d 大小写共存。
+func TestDaemonAndWebFlagsRegistered(t *testing.T) {
+	want := []struct {
+		name      string
+		shorthand string
+	}{
+		{name: "daemon", shorthand: "D"},
+		{name: "web", shorthand: ""},
+		{name: "listen", shorthand: ""},
+		{name: "port", shorthand: ""},
+		{name: "token", shorthand: ""},
+		{name: "token-file", shorthand: ""},
+		{name: "log-file", shorthand: ""},
+		{name: "route-mode", shorthand: ""},
+	}
+	for _, w := range want {
+		f := connectCmd.Flags().Lookup(w.name)
+		if f == nil {
+			t.Errorf("--%s 未注册", w.name)
+			continue
+		}
+		if f.Shorthand != w.shorthand {
+			t.Errorf("--%s shorthand = %q, 期望 %q", w.name, f.Shorthand, w.shorthand)
+		}
+	}
+	debug := rootCmd.PersistentFlags().Lookup("debug")
+	if debug == nil || debug.Shorthand != "d" {
+		t.Fatal("-d 必须保持为全局 debug flag")
+	}
+	daemonFlag := connectCmd.Flags().Lookup("daemon")
+	if daemonFlag == nil || daemonFlag.Shorthand != "D" {
+		t.Fatal("-D 必须绑定到 --daemon")
+	}
+	if !strings.Contains(connectCmd.Flags().Lookup("token").Usage, "不安全") {
+		t.Error("--token help 应提示明文风险")
+	}
+	if got := connectCmd.Flags().Lookup("route-mode").DefValue; got != config.DefaultRouteMode {
+		t.Errorf("--route-mode 默认值 = %q, 期望 %q", got, config.DefaultRouteMode)
+	}
+	if got := connectCmd.Flags().Lookup("port").DefValue; got != "8300" {
+		t.Errorf("--port 默认值 = %q, 期望 8300", got)
+	}
+}
+
+// TestResolveTokenPriority 覆盖 env > token-file > 明文 flag 的注入优先级。
+func TestResolveTokenPriority(t *testing.T) {
+	old := readTokenFile
+	t.Cleanup(func() { readTokenFile = old })
+	readTokenFile = func(path string) ([]byte, error) { return []byte("from-file\n"), nil }
+	env := func(m map[string]string) func(string) string {
+		return func(k string) string { return m[k] }
+	}
+
+	tests := []struct {
+		name    string
+		plain   string
+		file    string
+		env     map[string]string
+		want    string
+		wantErr bool
+	}{
+		{name: "nothing", want: ""},
+		{name: "plain only", plain: "from-flag", want: "from-flag"},
+		{name: "file only", file: "/etc/token", want: "from-file"},
+		{name: "env primary", plain: "p", file: "/etc/token", env: map[string]string{"GOVPN_WEB_TOKEN": "from-env"}, want: "from-env"},
+		{name: "env alias", env: map[string]string{"GVPN_TOKEN": "from-alias"}, want: "from-alias"},
+		{name: "plain and file conflict", plain: "p", file: "/etc/token", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := config.Default()
+			err := resolveToken(cfg, tt.plain, tt.file, env(tt.env))
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("resolveToken err = %v, wantErr = %t", err, tt.wantErr)
+			}
+			if err == nil && cfg.Token != tt.want {
+				t.Errorf("Token = %q, 期望 %q", cfg.Token, tt.want)
+			}
+			if err == nil && cfg.TokenFile != "" {
+				t.Errorf("注入成功后 TokenFile 应清空, 实际 %q", cfg.TokenFile)
+			}
+		})
+	}
+}
+
+// TestResolveTokenFileErrors 验证 token-file 读取失败/空内容不会静默放行。
+// TestInternalChildFlagHidden 保证 Cobra 能解析内部标记且不暴露在 help（否则子进程启动即 unknown flag）。
+func TestInternalChildFlagHidden(t *testing.T) {
+	f := connectCmd.Flags().Lookup(daemon.ChildFlagName)
+	if f == nil {
+		t.Fatalf("--%s 未注册，子进程会被 Cobra 拒绝", daemon.ChildFlagName)
+	}
+	if !f.Hidden {
+		t.Errorf("--%s 应为隐藏 flag", daemon.ChildFlagName)
+	}
+}
+
+func TestResolveTokenFileErrors(t *testing.T) {
+	old := readTokenFile
+	t.Cleanup(func() { readTokenFile = old })
+	cfg := config.Default()
+	readTokenFile = func(string) ([]byte, error) { return nil, os.ErrNotExist }
+	if err := resolveToken(cfg, "", "/missing", nil); !errors.Is(err, errUsage) {
+		t.Fatalf("读取失败应为 usageError, 实际 %v", err)
+	}
+	readTokenFile = func(string) ([]byte, error) { return []byte("  \n"), nil }
+	if err := resolveToken(cfg, "", "/empty", nil); err == nil {
+		t.Error("空 token 文件应报错")
 	}
 }

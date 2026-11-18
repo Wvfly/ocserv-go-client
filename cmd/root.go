@@ -56,6 +56,7 @@ func init() {
 	rootCmd.AddCommand(connectCmd)
 	rootCmd.AddCommand(disconnectCmd)
 	rootCmd.AddCommand(statusCmd)
+	rootCmd.AddCommand(serviceCmd)
 }
 
 // Execute 是程序入口：执行根命令，并按错误类别映射为进程退出码。
@@ -90,6 +91,7 @@ func exitCode(err error) int {
 	case errors.Is(err, platform.ErrTunnelSetup), errors.Is(err, cstp.ErrTunnel):
 		return ExitTunnel
 	default:
+		// daemon 启动失败、Web 端口占用等无专用退出码，统一落 ExitGeneral=1。
 		return ExitGeneral
 	}
 }

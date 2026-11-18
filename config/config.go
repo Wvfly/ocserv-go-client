@@ -27,10 +27,27 @@ const (
 	// DefaultUserAgent 是 HTTP 请求默认伪装的 User-Agent（AnyConnect 客户端）。
 	// 与 tlsutil 层的 uTLS ClientHello 指纹伪装配套，避免 HTTP 头层暴露 Go 默认 UA。
 	DefaultUserAgent = "Cisco AnyConnect VPN Agent"
+
+	// DefaultWebListen 是内置 Web 服务默认监听地址（仅回环，安全默认值）。
+	DefaultWebListen = "127.0.0.1"
+	// DefaultWebPort 是内置 Web 服务默认监听端口。
+	DefaultWebPort = 8300
+	// DefaultRouteMode 是默认路由策略；与 v1.7 行为一致（只走服务端下发网段）。
+	DefaultRouteMode = RouteModeTunnelOnly
+)
+
+// 路由策略字符串常量。config 层不 import policy（保持底座依赖方向单向），
+// 这里的值与 policy.RouteMode 的常量值严格一致，cmd 绑定 flag 时可直接比较/转换。
+const (
+	RouteModeGlobal           = "global"
+	RouteModeGlobalExcludeLAN = "global_exclude_lan"
+	RouteModeTunnelOnly       = "tunnel_only"
+	RouteModeCustom           = "custom"
 )
 
 // Config 保存连接所需的全部参数。
 // Password 由 --password-stdin 读入，禁止落盘或进入日志。
+// Token 是 Web 管理页的长期凭据，同样禁止落盘或进入日志；需要传递副本时用 RedactedClone。
 type Config struct {
 	Server      string
 	Auth        string
@@ -46,6 +63,36 @@ type Config struct {
 	ConfigFile  string // P2 预留
 	MTU         int
 	UserAgent   string
+
+	// ---- v1.8 WebUI 底座新增字段（零值保持 v1.7 行为不变）----
+	// Daemon 表示以 self re-exec 方式后台化（Windows 本期降级为 DETACHED 自重启）。
+	Daemon bool
+	// Web 表示启用内置 Web 管理页；daemon 模式下由 cmd 层默认置 true。
+	Web bool
+	// Listen 是 Web 监听地址，默认回环 127.0.0.1。
+	Listen string
+	// Port 是 Web 监听端口，默认 8300。
+	Port int
+	// Token 是 Web Bearer token（明文 flag 保留兼容，但日志/落盘必须脱敏）。
+	Token string
+	// TokenFile 是 0600 权限的 token 文件；与 Token 同时给出属于用法错误。
+	TokenFile string
+	// LogFile 是 daemon 日志文件路径；空值由 daemon 层决定落点。
+	LogFile string
+	// RouteMode 是初始路由策略，取值为 RouteMode* 常量之一。
+	RouteMode string
+}
+
+// WebConfig 是 Web/daemon 相关配置的有效值视图（已应用默认回退与规范化）。
+// 供 cmd 绑定 flag 与 web/session 启动时读取，避免各层重复写默认值。
+type WebConfig struct {
+	Enabled   bool
+	Listen    string
+	Port      int
+	Token     string
+	TokenFile string
+	LogFile   string
+	RouteMode string
 }
 
 // Default 返回一个带合理默认值的 Config。
@@ -55,6 +102,9 @@ func Default() *Config {
 		Fingerprint: "chrome",
 		MTU:         DefaultMTU,
 		UserAgent:   DefaultUserAgent,
+		Listen:      DefaultWebListen,
+		Port:        DefaultWebPort,
+		RouteMode:   DefaultRouteMode,
 	}
 }
 
@@ -69,7 +119,43 @@ func (c *Config) EffectiveUserAgent() string {
 	return c.UserAgent
 }
 
+// WebCfg 返回 Web/daemon 配置的有效值视图。
+// 零值字段按架构约定回退：空 Listen→127.0.0.1、0 Port→8300、空 RouteMode→tunnel_only；
+// RouteMode 大小写与首尾空白在此统一规范化。nil 接收者返回全默认值。
+func (c *Config) WebCfg() WebConfig {
+	if c == nil {
+		return WebConfig{
+			Listen:    DefaultWebListen,
+			Port:      DefaultWebPort,
+			RouteMode: DefaultRouteMode,
+		}
+	}
+	listen := c.Listen
+	if strings.TrimSpace(listen) == "" {
+		listen = DefaultWebListen
+	}
+	port := c.Port
+	if port == 0 {
+		port = DefaultWebPort
+	}
+	mode := strings.ToLower(strings.TrimSpace(c.RouteMode))
+	if mode == "" {
+		mode = DefaultRouteMode
+	}
+	return WebConfig{
+		Enabled:   c.Web,
+		Listen:    listen,
+		Port:      port,
+		Token:     c.Token,
+		TokenFile: c.TokenFile,
+		LogFile:   c.LogFile,
+		RouteMode: mode,
+	}
+}
+
 // Validate 校验配置的必填项与取值范围，返回明确的中文错误。
+// v1.8 新增：route-mode、token 双来源、启用 Web 时的端口/监听地址校验。
+// 所有新增校验对零值字段做默认回退，确保历史调用方（未走 Default()）不受影响。
 func (c *Config) Validate() error {
 	if strings.TrimSpace(c.Server) == "" {
 		return fmt.Errorf("参数校验: --server 不能为空")
@@ -100,7 +186,54 @@ func (c *Config) Validate() error {
 	if c.Insecure && c.CAFile != "" {
 		// 两者同时给出并非错误，但 --insecure 会令 CAFile 失效，这里仅做提示性放行。
 	}
+
+	// ---- Web/daemon 新增校验（零值走默认，不影响历史配置）----
+	wc := c.WebCfg()
+	switch wc.RouteMode {
+	case RouteModeGlobal, RouteModeGlobalExcludeLAN, RouteModeTunnelOnly, RouteModeCustom:
+	default:
+		return fmt.Errorf("参数校验: 不支持的 --route-mode %q（仅支持 global/global_exclude_lan/tunnel_only/custom）", wc.RouteMode)
+	}
+	if strings.TrimSpace(c.Token) != "" && strings.TrimSpace(c.TokenFile) != "" {
+		return fmt.Errorf("参数校验: --token 与 --token-file 不能同时给出")
+	}
+	if c.Web {
+		if wc.Port < 1 || wc.Port > 65535 {
+			return fmt.Errorf("参数校验: --port 必须在 1..65535 之间，当前为 %d", wc.Port)
+		}
+		if !validWebListen(wc.Listen) {
+			return fmt.Errorf("参数校验: --listen %q 不是合法的监听地址（应为 IP 或主机名，端口请用 --port 单独指定）", wc.Listen)
+		}
+	}
 	return nil
+}
+
+// validWebListen 校验 --listen：接受 IP（含 IPv6）与主机名，拒绝空串以外的
+// 非法字符、带端口的 host:port 形式（端口应由 --port 单独给出）。
+func validWebListen(listen string) bool {
+	s := strings.TrimSpace(listen)
+	if s == "" {
+		return false
+	}
+	if net.ParseIP(s) != nil {
+		return true
+	}
+	// host:port 形式不属于 --listen 的取值。
+	if _, _, err := net.SplitHostPort(s); err == nil {
+		return false
+	}
+	if strings.ContainsAny(s, "/\\ \t\r\n:[]%") {
+		return false
+	}
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '.':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // ServerAddr 返回带端口的 host:port 地址，缺省端口补 443。
@@ -126,12 +259,32 @@ func (c *Config) ServerName() string {
 	return strings.Trim(server, "[]")
 }
 
-// Redacted 返回脱敏后的配置摘要，供日志使用。密码字段永不输出明文。
+// Redacted 返回脱敏后的配置摘要，供日志使用。密码与 token 只输出占位符，
+// 永不输出明文；新增 Web 字段仅输出非敏感的运行参数。
 func (c *Config) Redacted() string {
 	pwd := ""
 	if c.Password != "" {
 		pwd = "***"
 	}
-	return fmt.Sprintf("server=%s auth=%s username=%s password=%s cert=%s key=%s fingerprint=%s dtls=%t insecure=%t ca=%s mtu=%d ua=%s",
-		c.ServerAddr(), c.Auth, c.Username, pwd, c.CertFile, c.KeyFile, c.Fingerprint, c.DTLS, c.Insecure, c.CAFile, c.MTU, c.EffectiveUserAgent())
+	token := ""
+	if strings.TrimSpace(c.Token) != "" {
+		token = "***"
+	}
+	wc := c.WebCfg()
+	return fmt.Sprintf("server=%s auth=%s username=%s password=%s cert=%s key=%s fingerprint=%s dtls=%t insecure=%t ca=%s mtu=%d ua=%s daemon=%t web=%t listen=%s port=%d route_mode=%s token=%s token_file=%s log_file=%s",
+		c.ServerAddr(), c.Auth, c.Username, pwd, c.CertFile, c.KeyFile, c.Fingerprint, c.DTLS, c.Insecure, c.CAFile, c.MTU, c.EffectiveUserAgent(),
+		c.Daemon, c.Web, wc.Listen, wc.Port, wc.RouteMode, token, c.TokenFile, c.LogFile)
+}
+
+// RedactedClone 返回配置的深拷贝（值语义），其中 Password 与 Token 已清空，
+// 供 daemon self re-exec 序列化到匿名管道时使用：凭据由独立的 Secret 通道传递，
+// argv / 环境变量 / state 文件均不出现明文。TokenFile 仅含路径，不是凭据本身，予以保留。
+func (c *Config) RedactedClone() Config {
+	if c == nil {
+		return Config{}
+	}
+	clone := *c
+	clone.Password = ""
+	clone.Token = ""
+	return clone
 }

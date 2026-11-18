@@ -12,6 +12,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/govpn/ocserv-go-client/config"
+	"github.com/govpn/ocserv-go-client/daemon"
 	"github.com/govpn/ocserv-go-client/logger"
 	"github.com/govpn/ocserv-go-client/session"
 )
@@ -26,6 +27,7 @@ const (
 var (
 	isTerminal         = term.IsTerminal
 	readPasswordNoEcho = term.ReadPassword
+	readTokenFile      = os.ReadFile
 )
 
 // connect 子命令的局部 flag 变量。
@@ -43,6 +45,18 @@ var (
 	flagInsecure      bool
 	flagMTU           int
 	flagUserAgent     string
+
+	// v1.8 daemon / Web / 路由策略 flag。
+	flagDaemon    bool
+	flagWeb       bool
+	flagListen    string
+	flagPort      int
+	flagToken     string
+	flagTokenFile string
+	flagLogFile   string
+	flagRouteMode string
+	// flagChildChannel 是 daemon 子进程私有标记（隐藏，不出现在 help）。
+	flagChildChannel string
 )
 
 // connectCmd 是 connect 子命令。
@@ -67,10 +81,39 @@ func init() {
 	f.BoolVar(&flagInsecure, "insecure", false, "跳过服务端证书校验（不推荐）")
 	f.IntVar(&flagMTU, "mtu", config.DefaultMTU, "隧道 MTU")
 	f.StringVar(&flagUserAgent, "useragent", config.DefaultUserAgent, "HTTP User-Agent（伪装 AnyConnect 客户端）")
+
+	// -D 是 daemon；-d 是全局 debug flag（root.go），大小写区分、可同时给出。
+	f.BoolVarP(&flagDaemon, "daemon", "D", false, "后台守护：父进程启动常驻子进程后立即返回（systemd 下自动忽略）")
+	f.BoolVar(&flagWeb, "web", false, "启用内置 Web 管理页（-D 时默认开启，可用 --web=false 关闭）")
+	f.StringVar(&flagListen, "listen", config.DefaultWebListen, "Web 监听地址（默认仅回环 127.0.0.1；非回环必须配置 token）")
+	f.IntVar(&flagPort, "port", config.DefaultWebPort, "Web 监听端口（1..65535）")
+	f.StringVar(&flagToken, "token", "", "Web Bearer token（不安全：会进入进程列表；建议 GOVPN_WEB_TOKEN 或 --token-file）")
+	f.StringVar(&flagTokenFile, "token-file", "", "从 0600 权限文件读取 Web token（推荐）")
+	f.StringVar(&flagLogFile, "log-file", "", "daemon 日志路径（默认 <state目录>/govpn.log）")
+	f.StringVar(&flagRouteMode, "route-mode", config.DefaultRouteMode,
+		"初始路由策略：global | global_exclude_lan | tunnel_only | custom（默认 tunnel_only，等价 v1.7）")
+
+	// 内部子进程标记：必须注册，否则 Cobra 会在 RunE 之前报 unknown flag。
+	f.StringVar(&flagChildChannel, daemon.ChildFlagName, "", "内部使用：daemon 子进程凭据通道")
+	_ = f.MarkHidden(daemon.ChildFlagName)
 }
 
-// runConnect 组装配置并启动 Session。
+// runConnect 组装配置并启动 Session；daemon 父进程只负责 spawn 后立即返回。
 func runConnect(cmd *cobra.Command, args []string) error {
+	// daemon 子进程：从私有通道读回脱敏配置与凭据，直接走连接流程。
+	// 注意必须最先处理，避免子进程再次读 stdin / 重新 daemon 化。
+	if daemon.IsChild() {
+		child, err := daemon.ReadChildConfig()
+		if err != nil {
+			return err
+		}
+		cfg := &child.Cfg
+		cfg.Password = child.Secret
+		cfg.Token = child.Token
+		logger.WithStage(logger.StageCmd).Debugf("daemon 子进程连接参数: %s", cfg.Redacted())
+		return session.New(cfg).Connect(cmd.Context())
+	}
+
 	cfg := config.Default()
 	cfg.Server = flagServer
 	cfg.Auth = flagAuth
@@ -86,17 +129,93 @@ func runConnect(cmd *cobra.Command, args []string) error {
 	cfg.Debug = debugFlag
 	cfg.ConfigFile = configFileFlag
 
+	cfg.Daemon = flagDaemon
+	// --web 未显式给出时，-D 默认开启内置 Web（前台默认关闭）。
+	cfg.Web = flagWeb
+	if flagDaemon && !cmd.Flags().Changed("web") {
+		cfg.Web = true
+	}
+	cfg.Listen = flagListen
+	cfg.Port = flagPort
+	cfg.LogFile = flagLogFile
+	cfg.RouteMode = flagRouteMode
+
+	if err := resolveToken(cfg, flagToken, flagTokenFile, os.Getenv); err != nil {
+		return err
+	}
 	if err := resolvePassword(cfg, flagPassword, flagPasswordStdin, readPasswordInteractive, os.Stdin); err != nil {
 		return err
 	}
-
 	if err := cfg.Validate(); err != nil {
 		return usageError(err)
 	}
 	logger.WithStage(logger.StageCmd).Debugf("连接参数: %s", cfg.Redacted())
 
-	s := session.New(cfg)
-	return s.Connect(cmd.Context())
+	// systemd 环境或显式非 daemon：直接前台连接（T05 会在此接入 Session 的 Web/PolicyManager）。
+	if !daemon.ShouldDaemon(cfg) {
+		return session.New(cfg).Connect(cmd.Context())
+	}
+
+	unlock, err := daemon.AcquireInstanceLock()
+	if err != nil {
+		return err
+	}
+	pid, err := daemon.Spawn(cfg, daemon.Credentials{Password: cfg.Password, Token: cfg.Token})
+	unlock() // 单实例锁仅用于防止 spawn 竞态；常驻身份由 PID/state 承担
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "govpn 已在后台启动（PID %d）；使用 govpn status 查看状态\n", pid)
+	return nil
+}
+
+// resolveToken 按 env > token-file > 明文 flag 的优先级注入 Web token。
+// 注入结果写入 cfg.Token；cfg.TokenFile 在读取成功后清空，避免与 T01 Validate 的
+// "token/token-file 双来源冲突" 校验误判（Validate 只做显式冲突检测，不做注入）。
+func resolveToken(cfg *config.Config, plain, tokenFile string, envLookup func(string) string) error {
+	if cfg == nil {
+		return usageError(fmt.Errorf("配置为空，无法注入 token"))
+	}
+	envToken := ""
+	if envLookup != nil {
+		envToken = strings.TrimSpace(envLookup("GOVPN_WEB_TOKEN"))
+		if envToken == "" {
+			envToken = strings.TrimSpace(envLookup("GVPN_TOKEN")) // 团队约定的别名
+		}
+	}
+	plain = strings.TrimSpace(plain)
+	tokenFile = strings.TrimSpace(tokenFile)
+
+	switch {
+	case envToken != "":
+		cfg.Token = envToken
+		cfg.TokenFile = ""
+		if plain != "" || tokenFile != "" {
+			logger.WithStage(logger.StageCmd).Warnf("环境变量 token 优先级最高，已忽略 --token/--token-file")
+		}
+	case tokenFile != "":
+		if plain != "" {
+			return usageError(fmt.Errorf("--token 与 --token-file 不能同时使用"))
+		}
+		data, err := readTokenFile(tokenFile)
+		if err != nil {
+			return usageError(fmt.Errorf("读取 --token-file 失败: %w", err))
+		}
+		token := strings.TrimSpace(string(data))
+		if token == "" {
+			return usageError(fmt.Errorf("--token-file 内容为空"))
+		}
+		cfg.Token = token
+		cfg.TokenFile = ""
+	case plain != "":
+		cfg.Token = plain
+		cfg.TokenFile = ""
+		logger.WithStage(logger.StageCmd).Warnf("明文 --token 会暴露在进程列表，建议改用 GOVPN_WEB_TOKEN 或 --token-file")
+	default:
+		cfg.Token = ""
+		cfg.TokenFile = ""
+	}
+	return nil
 }
 
 // resolvePassword 依据 --password / --password-stdin 两个来源解析密码并写入 cfg。

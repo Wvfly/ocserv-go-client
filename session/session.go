@@ -7,24 +7,31 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/govpn/ocserv-go-client/auth"
 	"github.com/govpn/ocserv-go-client/config"
 	"github.com/govpn/ocserv-go-client/cstp"
+	"github.com/govpn/ocserv-go-client/daemon"
 	"github.com/govpn/ocserv-go-client/disconnectsignal"
 	"github.com/govpn/ocserv-go-client/dtls"
 	"github.com/govpn/ocserv-go-client/logger"
+	"github.com/govpn/ocserv-go-client/model"
 	"github.com/govpn/ocserv-go-client/platform"
+	"github.com/govpn/ocserv-go-client/policy"
 	"github.com/govpn/ocserv-go-client/state"
 	"github.com/govpn/ocserv-go-client/tlsutil"
 	"github.com/govpn/ocserv-go-client/tunnel"
+	"github.com/govpn/ocserv-go-client/web"
 )
 
 // Session 是连接的唯一资源 owner，所有创建的资源即时登记以便 Close 逆序清理。
@@ -44,10 +51,218 @@ type Session struct {
 	closeErr  error
 	sigMu     sync.Mutex
 	sigStop   chan struct{}
+
+	// ---- v1.8 Web/策略集成（只追加，不改上面的连接字段与注入点）----
+	// snapshot 存 model.WebStatus 值，Session 单写、Web handler 多读。
+	snapshot   atomic.Value
+	policyMgr  *policy.PolicyManager
+	webSrv     *web.Server
+	connServer string
+	connLocal  string
+	connTunnel string
+	connMTU    int
+	connStart  time.Time
 }
+
+// 编译期断言：Session 满足 Web 的依赖倒置接口（Web 不反向依赖 Session）。
+var (
+	_ web.StateProvider = (*Session)(nil)
+	_ web.Controller    = (*Session)(nil)
+)
 
 // New 构造 Session。
 func New(cfg *config.Config) *Session { return &Session{cfg: cfg} }
+
+// ---- web.StateProvider 实现：进程内快照，零 IPC ----
+
+// publishSnapshot 发布连接快照（由 Connect 单写）；流量字节计数 forwarder 暂未提供，
+// 按架构约定先写零值并在注释标注，避免为本期改动 forwarder 的读写热路径。
+func (s *Session) publishSnapshot(connected bool) {
+	if s == nil {
+		return
+	}
+	view := s.policyView()
+	st := model.WebStatus{
+		Connected:   connected,
+		Server:      s.connServer,
+		LocalIP:     s.connLocal,
+		Tunnel:      s.connTunnel,
+		MTU:         s.connMTU,
+		RXBytes:     0, // forwarder 当前无字节计数；按架构约定先写零值，不改其热路径
+		TXBytes:     0,
+		Mode:        view.Mode,
+		ApplyStatus: view.ApplyStatus,
+		Routes:      view.Rules,
+	}
+	s.snapshot.Store(st)
+}
+
+// Snapshot 返回连接状态快照；uptime 在读取时按连接起点计算，无需轮询写入。
+func (s *Session) Snapshot() model.WebStatus {
+	if s == nil {
+		return model.WebStatus{}
+	}
+	v := s.snapshot.Load()
+	st, ok := v.(model.WebStatus)
+	if !ok {
+		st = model.WebStatus{}
+	}
+	if st.Connected && !s.connStart.IsZero() {
+		st.UptimeSec = int64(time.Since(s.connStart).Seconds())
+	}
+	return st
+}
+
+// policyView 从 PolicyManager 读取深拷贝视图；未初始化时按配置模式返回空策略。
+func (s *Session) policyView() model.PolicyViewDTO {
+	mode := ""
+	if s.cfg != nil {
+		mode = s.cfg.RouteMode
+	}
+	if s.policyMgr == nil {
+		return model.PolicyViewDTO{Mode: mode, ApplyStatus: string(policy.StatusApplied)}
+	}
+	v := s.policyMgr.Current()
+	rules := make([]model.RouteView, 0, len(v.Rules))
+	for _, r := range v.Rules {
+		rules = append(rules, model.RouteView{CIDR: r.CIDR, Via: r.Via, Origin: r.Origin, Deleted: r.Deleted})
+	}
+	return model.PolicyViewDTO{
+		Mode:        string(v.Mode),
+		ApplyStatus: string(v.ApplyStatus),
+		Rules:       rules,
+	}
+}
+
+// Policy 返回当前策略视图（Web handler 只读）。
+func (s *Session) Policy() model.PolicyViewDTO { return s.policyView() }
+
+// ---- web.Controller 实现：委派 PolicyManager，状态机统一在那里维护 ----
+
+// ApplyPolicy 切换策略；mode/sshConfirmed 来自 Web POST /api/policy。
+func (s *Session) ApplyPolicy(ctx context.Context, mode string, sshConfirmed bool) model.ApplyResultDTO {
+	if s.policyMgr == nil {
+		return model.ApplyResultDTO{
+			Status:  string(policy.StatusFailed),
+			Message: "策略管理器尚未初始化（连接建立后才能切换策略）",
+		}
+	}
+	current := s.policyMgr.Current()
+	res := s.policyMgr.Apply(ctx, policy.Policy{
+		Mode:         policy.RouteMode(mode),
+		Rules:        current.Rules,
+		LANExcludes:  current.LANExcludes,
+		SSHConfirmed: sshConfirmed,
+	})
+	s.publishSnapshot(true)
+	return model.ApplyResultDTO{
+		Status:        string(res.Status),
+		Message:       res.Message,
+		NeedReconnect: res.NeedReconnect,
+	}
+}
+
+// AddRoute 增加用户路由，委派 PolicyManager 后刷新快照。
+func (s *Session) AddRoute(ctx context.Context, cidr string) model.ApplyResultDTO {
+	if s.policyMgr == nil {
+		return model.ApplyResultDTO{Status: string(policy.StatusFailed), Message: "策略管理器尚未初始化"}
+	}
+	res := s.policyMgr.AddRoute(ctx, cidr)
+	s.publishSnapshot(true)
+	return model.ApplyResultDTO{Status: string(res.Status), Message: res.Message, NeedReconnect: res.NeedReconnect}
+}
+
+// DelRoute 删除路由，委派 PolicyManager 后刷新快照。
+func (s *Session) DelRoute(ctx context.Context, cidr string) model.ApplyResultDTO {
+	if s.policyMgr == nil {
+		return model.ApplyResultDTO{Status: string(policy.StatusFailed), Message: "策略管理器尚未初始化"}
+	}
+	res := s.policyMgr.DelRoute(ctx, cidr)
+	s.publishSnapshot(true)
+	return model.ApplyResultDTO{Status: string(res.Status), Message: res.Message, NeedReconnect: res.NeedReconnect}
+}
+
+// injectRouteContext 把 TUN/服务端 IP 注入 Linux 策略路由执行器。
+// platform.RouteContext 定义在 T02 的 *_linux.go 中（Windows 编译不存在该类型），
+// 因此这里用反射按字段名填充，保持 session 平台无关、双平台均可编译；
+// 未实现该 setter 的平台（含 Windows 降级路径）静默跳过。
+func injectRouteContext(pf platform.Platform, tunIP, serverIP net.IP) {
+	exec, ok := platform.AsExecutor(pf)
+	if !ok {
+		return
+	}
+	setter := reflect.ValueOf(exec).MethodByName("SetRouteContext")
+	if !setter.IsValid() || setter.Type().NumIn() != 1 {
+		return
+	}
+	ctx := reflect.New(setter.Type().In(0)).Elem()
+	if ctx.Kind() != reflect.Struct {
+		return
+	}
+	values := map[string]net.IP{"TunIP": tunIP, "ServerIP": serverIP}
+	for name, ip := range values {
+		if ip == nil {
+			continue
+		}
+		f := ctx.FieldByName(name)
+		if f.IsValid() && f.CanSet() && f.Type() == reflect.TypeOf(net.IP{}) {
+			f.Set(reflect.ValueOf(ip))
+		}
+	}
+	setter.Call([]reflect.Value{ctx})
+}
+
+// attachPolicyAndWeb 在网络配置完成（第 6 步之后）追加：上下文注入 → 策略管理器 → 内置 Web。
+// 该函数只在 Connect 中被追加调用，既有 1–8 步顺序与全部 mock 注入点保持不变。
+func (s *Session) attachPolicyAndWeb(ctx context.Context, tunIP net.IP, serverRoutes []model.Route, tunnelName string) error {
+	mode, err := policy.ParseMode(s.cfg.RouteMode)
+	if err != nil {
+		mode = policy.ModeTunnelOnly
+	}
+
+	// Linux 全局策略需要 tunIP/physIP/physGW/serverIP；后三者由平台层 best-effort 发现，
+	// 这里只注入能可靠取得的两项，缺失项由 route_linux.go 的 DiscoverContext 补齐。
+	var serverIP net.IP
+	if host := s.cfg.ServerName(); host != "" {
+		if addr, e := net.ResolveIPAddr("ip4", host); e == nil {
+			serverIP = addr.IP
+		} else {
+			logger.WithStage(logger.StageSession).Warnf("解析 VPN 服务端 IP 失败（跳过 /32 钉住）: %v", e)
+		}
+	}
+	injectRouteContext(s.pf, tunIP, serverIP)
+
+	mgr := policy.NewManager(s.pf, policy.ConfigSnapshot{
+		ServerIP:     serverIP,
+		TunnelIP:     tunIP,
+		ServerRoutes: serverRoutes,
+		TunnelName:   tunnelName,
+		RouteMode:    mode,
+	})
+	s.policyMgr = mgr
+	// 用户已通过 --route-mode 显式选择，global 类视为已确认（页面切换仍需二次确认）。
+	if res := mgr.Apply(ctx, policy.Policy{Mode: mode, SSHConfirmed: true, LANExcludes: policy.DefaultLANExcludes()}); res.Status == policy.StatusFailed {
+		logger.WithStage(logger.StageSession).Warnf("初始路由策略 %s 应用失败: %s", mode, res.Message)
+	}
+
+	if !s.cfg.Web {
+		s.publishSnapshot(true)
+		return nil
+	}
+	srv, err := web.New(s.cfg.WebCfg(), s, s)
+	if err != nil {
+		return fmt.Errorf("session: 启动 Web 服务失败: %w", err)
+	}
+	s.webSrv = srv
+	go func() {
+		if e := srv.Start(ctx); e != nil {
+			logger.WithStage(logger.StageSession).Warnf("Web 服务异常退出: %v", e)
+		}
+	}()
+	logger.WithStage(logger.StageSession).Infof("内置 Web 已启动 %s（mode=%s）", srv.Addr(), mode)
+	s.publishSnapshot(true)
+	return nil
+}
 
 // startDisconnectListener 可注入，便于单测用 fake 替代真实 IPC。
 // 生产构建下即 disconnectsignal.Serve（Unix 为空操作，Windows 为命名管道）。
@@ -193,14 +408,31 @@ func (s *Session) Connect(ctx context.Context) error {
 	}
 	logger.WithStage(logger.StageSession).Infof("TUN %s 已就绪，开始数据转发", s.tun.Name())
 
+	// 6.5) 追加：策略路由上下文 + PolicyManager + 可选内置 Web（不改上面第 1–6 步顺序）。
+	s.connServer = s.cfg.ServerAddr()
+	s.connLocal = tc.Info.Address.String()
+	s.connTunnel = s.data.Kind()
+	s.connMTU = mtu
+	s.connStart = time.Now()
+	if err := s.attachPolicyAndWeb(runCtx, tc.Info.Address, tc.Routes, s.tun.Name()); err != nil {
+		return err
+	}
+
 	// 7) 写状态文件。
 	st := &state.ConnState{
 		PID:       os.Getpid(),
 		Server:    s.cfg.ServerAddr(),
 		LocalIP:   tc.Info.Address.String(),
 		Tunnel:    s.data.Kind(),
-		StartedAt: time.Now(),
+		StartedAt: s.connStart,
 		MTU:       mtu,
+		Web: state.WebInfo{
+			Enabled: s.cfg.Web,
+			Listen:  s.cfg.WebCfg().Listen,
+			Port:    s.cfg.WebCfg().Port,
+		},
+		Mode:        s.cfg.RouteMode,
+		ApplyStatus: string(s.policyView().ApplyStatus),
 	}
 	if err := state.Save(st); err != nil {
 		return fmt.Errorf("session: 保存状态失败: %w", err)
@@ -259,6 +491,8 @@ func (s *Session) stopSignals() {
 // Close 是唯一的资源清理入口，幂等；逆序清理状态/转发资源/网络配置/连接。
 func (s *Session) Close() error {
 	s.closeOnce.Do(func() {
+		// 追加：先发布断开态快照，页面下一次轮询即可看到（不影响既有清理顺序）。
+		s.publishSnapshot(false)
 		if s.cancel != nil {
 			s.cancel()
 		}
@@ -294,6 +528,23 @@ func (s *Session) Close() error {
 					s.closeErr = fmt.Errorf("session: 平台恢复失败: %w", err)
 				}
 			}
+		}
+
+		// ---- 以下为 v1.8 追加清理：逆序、幂等、单项失败不影响其它步骤 ----
+		if s.webSrv != nil {
+			if err := s.webSrv.Close(); err != nil && s.closeErr == nil {
+				s.closeErr = fmt.Errorf("session: 关闭 Web 服务失败: %w", err)
+			}
+			s.webSrv = nil
+		}
+		if s.policyMgr != nil {
+			if err := s.policyMgr.Clear(context.Background()); err != nil && s.closeErr == nil {
+				s.closeErr = fmt.Errorf("session: 清理策略路由失败: %w", err)
+			}
+			s.policyMgr = nil
+		}
+		if err := daemon.RemovePID(); err != nil && s.closeErr == nil {
+			s.closeErr = fmt.Errorf("session: 清除 daemon PID 失败: %w", err)
 		}
 	})
 	return s.closeErr

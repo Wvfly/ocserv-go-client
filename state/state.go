@@ -19,7 +19,18 @@ const defaultStatePath = "/run/govpn/state.json"
 // ErrNotFound 表示状态文件不存在（未连接）。
 var ErrNotFound = errors.New("未找到连接状态文件（当前未连接）")
 
+// WebInfo 记录内置 Web 管理页的运行信息（零值表示未启用）。
+// 注意：token 等敏感信息永不写入 state 文件，这里只记录监听参数。
+type WebInfo struct {
+	Enabled bool   `json:"enabled"`
+	Listen  string `json:"listen,omitempty"`
+	Port    int    `json:"port,omitempty"`
+}
+
 // ConnState 是落盘的连接状态。
+//
+// 向后兼容约定：v1.8 新增的 Web/Mode/ApplyStatus 字段对旧状态文件缺省容忍——
+// json.Unmarshal 对缺失字段赋零值，Load 不报错；旧版 CLI 读取新文件也会忽略多余字段。
 type ConnState struct {
 	PID       int       `json:"pid"`
 	Server    string    `json:"server"`
@@ -27,6 +38,14 @@ type ConnState struct {
 	Tunnel    string    `json:"tunnel"` // "cstp" | "dtls"
 	StartedAt time.Time `json:"started_at"`
 	MTU       int       `json:"mtu"`
+
+	// ---- v1.8 WebUI 新增字段（零值不影响 v1.7 行为）----
+	// Web 是内置 Web 服务运行信息；未启用时为零值。
+	Web WebInfo `json:"web"`
+	// Mode 是当前路由策略（policy.RouteMode 的字符串值，如 tunnel_only/global）。
+	Mode string `json:"mode,omitempty"`
+	// ApplyStatus 是最近一次策略应用状态（applied/dirty/partial_reconnect/failed）。
+	ApplyStatus string `json:"apply_status,omitempty"`
 }
 
 // Path 返回状态文件路径。可用 GOVPN_STATE_PATH 覆盖以便测试/非标准环境。

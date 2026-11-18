@@ -23,3 +23,57 @@ type TunnelInfo struct {
 	MTU     int
 	Full    bool // full tunnel 标志；split tunnel 预留
 }
+
+// ---- v1.8 WebUI 公共 DTO（底座，web / session / policy 均可依赖）----
+// 这些结构只做数据传输，不含行为；依赖方向保持 model 在最底层。
+
+// RouteView 是管理页展示/增删的一条路由规则。
+// Via 取值："tun"（走隧道）| "physical"（钉住原物理网卡）。
+// Origin 取值："server"（服务端下发）| "user"（用户增删）| "lan-exclude" | "ssh-pin"。
+// Deleted 表示服务端下发路由被用户标记删除：本连接移除，下次连接不再继承。
+type RouteView struct {
+	CIDR    string `json:"cidr"`
+	Via     string `json:"via,omitempty"`
+	Origin  string `json:"origin,omitempty"`
+	Deleted bool   `json:"deleted,omitempty"`
+}
+
+// WebStatus 是 GET /api/status 的状态快照 DTO。
+// 由 Session 写入进程内 atomic.Value（单写多读），Web handler 只读。
+// ApplyStatus 取值见 policy.ApplyStatus：applied/dirty/partial_reconnect/failed。
+type WebStatus struct {
+	Connected   bool        `json:"connected"`
+	Server      string      `json:"server"`
+	LocalIP     string      `json:"local_ip"`
+	Tunnel      string      `json:"tunnel"`
+	MTU         int         `json:"mtu"`
+	UptimeSec   int64       `json:"uptime_sec"`
+	RXBytes     uint64      `json:"rx_bytes"`
+	TXBytes     uint64      `json:"tx_bytes"`
+	Mode        string      `json:"mode"`
+	ApplyStatus string      `json:"apply_status"`
+	Routes      []RouteView `json:"routes"`
+}
+
+// ApplyResultDTO 是策略切换/路由增删端点的结果 DTO。
+// 与 policy.ApplyResult 字段一一对应，web 层负责转换，避免 policy 依赖 web。
+type ApplyResultDTO struct {
+	Status        string `json:"status"`
+	Message       string `json:"message"`
+	NeedReconnect bool   `json:"need_reconnect"`
+}
+
+// PolicyViewDTO 是 GET /api/routes 的响应 DTO：当前策略模式 + 应用状态 + 规则表。
+type PolicyViewDTO struct {
+	Mode        string      `json:"mode"`
+	ApplyStatus string      `json:"apply_status"`
+	Rules       []RouteView `json:"rules"`
+}
+
+// APIEnvelope 是统一 API 响应包装：{code, data, message}，code=0 成功、非 0 失败，
+// HTTP 状态码由 handler 同步设置。Data 可为上述任一 DTO 或 nil。
+type APIEnvelope struct {
+	Code    int    `json:"code"`
+	Data    any    `json:"data,omitempty"`
+	Message string `json:"message,omitempty"`
+}

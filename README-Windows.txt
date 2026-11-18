@@ -76,3 +76,26 @@ govpn for Windows —— 运行须知
    其它命令：
    govpn.exe status
    govpn.exe disconnect
+
+
+8) v1.8 后台运行与内置 Web（Windows）
+
+   后台运行（降级模式：DETACHED_PROCESS 自重启，父进程立即返回）：
+     govpn.exe connect --server vpn.example.com --username alice --password-stdin -D
+
+   -D 默认开启内置 Web，默认只监听回环： http://127.0.0.1:8300/
+   可用 --web=false 关闭，--listen/--port 修改监听地址端口。
+   密码与 Web token 绝不会写进子进程命令行；Windows 降级路径通过一次性环境变量把
+   凭据交给子进程（读取后立即清除），因此仍请不要把 token 分享给本机其它账户使用。
+
+   token 推荐先设置环境变量 GOVPN_WEB_TOKEN（PowerShell: set / env），或使用
+   --token-file 指向 0600 权限文件；--token 明文会进入进程列表，仅用于排障。
+   非回环 --listen 必须配 token，否则启动失败。
+
+   路由策略：--route-mode tunnel_only|custom|global|global_exclude_lan
+   默认 tunnel_only（等价旧版）。global 类在本平台是降级实现：主表默认路由 +
+   网关/LAN/SSH 对端 /32 例外，无法完全保护 SSH 回包，请只在物理控制台旁使用，
+   页面会给出明确红色/橙色警示并要求二次确认。
+
+   服务化：govpn.exe service install/start/stop/run 目前是 P1 骨架（返回未启用提示），
+   生产请以管理员终端运行 -D，或等待 P1 的 Windows 服务完整生命周期。

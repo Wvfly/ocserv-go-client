@@ -6,13 +6,17 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/govpn/ocserv-go-client/config"
+	"github.com/govpn/ocserv-go-client/daemon"
 	"github.com/govpn/ocserv-go-client/model"
 	"github.com/govpn/ocserv-go-client/platform"
+	"github.com/govpn/ocserv-go-client/policy"
+	"github.com/govpn/ocserv-go-client/web"
 )
 
 // restoreErrPlatform 是只关注 Restore 返回错误的 mock Platform，
@@ -213,4 +217,143 @@ func TestStartDisconnectMonitorNilStop(t *testing.T) {
 		t.Fatal("nil stop 应被归一为 no-op")
 	}
 	stop() // 不应 panic
+}
+
+// ---------- T05：Session 实现 web.StateProvider / web.Controller ----------
+
+// sessionFakeExecutor 记录 ApplyPlan 调用，供 Controller 委派验证。
+type sessionFakeExecutor struct {
+	plans int
+	caps  platform.PlatformCapability
+}
+
+func (f *sessionFakeExecutor) ApplyPlan(*platform.RoutePlan) error { f.plans++; return nil }
+func (f *sessionFakeExecutor) ClearPlan() error                    { return nil }
+func (f *sessionFakeExecutor) Capability() platform.PlatformCapability {
+	return f.caps
+}
+
+type sessionStubState struct{}
+
+func (sessionStubState) Snapshot() model.WebStatus   { return model.WebStatus{} }
+func (sessionStubState) Policy() model.PolicyViewDTO { return model.PolicyViewDTO{} }
+
+type sessionStubController struct{}
+
+func (sessionStubController) ApplyPolicy(context.Context, string, bool) model.ApplyResultDTO {
+	return model.ApplyResultDTO{Status: "applied"}
+}
+func (sessionStubController) AddRoute(context.Context, string) model.ApplyResultDTO {
+	return model.ApplyResultDTO{Status: "applied"}
+}
+func (sessionStubController) DelRoute(context.Context, string) model.ApplyResultDTO {
+	return model.ApplyResultDTO{Status: "applied"}
+}
+
+// TestSessionProviderWithoutConnect 验证连接前 Snapshot/Policy 安全返回零值，Controller 明确失败不 panic。
+func TestSessionProviderWithoutConnect(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server = "vpn.example.com"
+	cfg.RouteMode = config.RouteModeTunnelOnly
+	s := New(cfg)
+
+	if got := s.Snapshot(); got.Connected || got.Server != "" {
+		t.Errorf("连接前快照应为空: %+v", got)
+	}
+	if got := s.Policy(); got.Mode != config.RouteModeTunnelOnly {
+		t.Errorf("连接前策略应回退配置模式, 实际 %q", got.Mode)
+	}
+	for _, res := range []model.ApplyResultDTO{
+		s.ApplyPolicy(context.Background(), "custom", false),
+		s.AddRoute(context.Background(), "10.0.0.0/8"),
+		s.DelRoute(context.Background(), "10.0.0.0/8"),
+	} {
+		if res.Status != string(policy.StatusFailed) || res.Message == "" {
+			t.Errorf("无管理器时 Controller 应明确失败: %+v", res)
+		}
+	}
+}
+
+// TestSessionControllerDelegatesToManager 验证 Provider/Controller 正确读取并委派 PolicyManager。
+func TestSessionControllerDelegatesToManager(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server = "vpn.example.com"
+	cfg.RouteMode = config.RouteModeTunnelOnly
+	s := New(cfg)
+	exec := &sessionFakeExecutor{caps: platform.PlatformCapability{SourceBasedRouting: true, CanHotSwitchGlobal: true}}
+	s.policyMgr = policy.NewManager(exec, policy.ConfigSnapshot{
+		ServerRoutes: []model.Route{{Dest: net.IPNet{IP: net.ParseIP("10.10.5.0").To4(), Mask: net.CIDRMask(24, 32)}}},
+		RouteMode:    policy.ModeTunnelOnly,
+	})
+	s.connServer = "vpn.example.com:443"
+	s.connLocal = "172.25.4.15"
+	s.connTunnel = "cstp"
+	s.connMTU = 1406
+	s.connStart = time.Now()
+	s.publishSnapshot(true)
+
+	res := s.ApplyPolicy(context.Background(), string(policy.ModeCustom), false)
+	if res.Status != string(policy.StatusApplied) {
+		t.Fatalf("ApplyPolicy = %+v", res)
+	}
+	snap := s.Snapshot()
+	if !snap.Connected || snap.Mode != string(policy.ModeCustom) || snap.Server != "vpn.example.com:443" || snap.MTU != 1406 {
+		t.Fatalf("快照字段异常: %+v", snap)
+	}
+	if snap.UptimeSec < 0 {
+		t.Error("uptime 不应为负")
+	}
+	if len(snap.Routes) == 0 || snap.Routes[0].CIDR != "10.10.5.0/24" {
+		t.Errorf("快照应含服务端下发路由: %+v", snap.Routes)
+	}
+	if got := s.Policy(); got.Mode != string(policy.ModeCustom) || len(got.Rules) == 0 {
+		t.Errorf("Policy() = %+v", got)
+	}
+
+	if got := s.AddRoute(context.Background(), "192.168.77.0/24"); got.Status != string(policy.StatusApplied) {
+		t.Fatalf("AddRoute = %+v", got)
+	}
+	if got := s.DelRoute(context.Background(), "192.168.77.0/24"); got.Status != string(policy.StatusApplied) {
+		t.Fatalf("DelRoute = %+v", got)
+	}
+	if exec.plans < 3 {
+		t.Errorf("三次变更应至少触发 3 次 ApplyPlan, 实际 %d", exec.plans)
+	}
+}
+
+// TestSessionCloseCleansPIDAndWeb 验证 Close 追加的 PID 清理与 Web 关闭幂等，且既有 pf.Restore 仍执行一次。
+func TestSessionCloseCleansPIDAndWeb(t *testing.T) {
+	t.Setenv("GOVPN_STATE_PATH", filepath.Join(t.TempDir(), "state.json"))
+	if err := daemon.WritePID(4242); err != nil {
+		t.Fatalf("WritePID 失败: %v", err)
+	}
+	srv, err := web.New(config.Default().WebCfg(), sessionStubState{}, sessionStubController{})
+	if err != nil {
+		t.Fatalf("web.New 失败: %v", err)
+	}
+
+	pf := &restoreErrPlatform{}
+	s := New(&config.Config{})
+	s.pf = pf
+	s.webSrv = srv
+	s.publishSnapshot(true)
+
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close() 失败: %v", err)
+	}
+	if pf.restoreN != 1 {
+		t.Errorf("既有 Restore 应仍执行一次, 实际 %d", pf.restoreN)
+	}
+	if _, err := daemon.ReadPID(); err == nil {
+		t.Error("Close() 后 PID 文件应被清理")
+	}
+	if s.Snapshot().Connected {
+		t.Error("Close() 后快照应为断开态")
+	}
+	if err := s.Close(); err != nil {
+		t.Errorf("第二次 Close 应幂等成功: %v", err)
+	}
+	if pf.restoreN != 1 {
+		t.Errorf("幂等 Close 不应重复 Restore, 实际 %d", pf.restoreN)
+	}
 }

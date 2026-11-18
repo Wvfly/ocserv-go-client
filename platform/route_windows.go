@@ -1,0 +1,264 @@
+//go:build windows
+// +build windows
+
+// Package platform —— Windows 策略路由执行层（PlatformExecutor 的降级实现）。
+//
+// Windows 无 source-based routing 等价能力，global 类只能降级为：
+//
+//	主表默认路由（走 TUN） + 物理网关 /32 例外 + LAN 例外 + SSH 对端 /32 钉住。
+//
+// 页面需明确标注“无法完全保护 SSH 回包，建议物理控制台操作”（Capability.Note）。
+//
+// 所有 netsh 命令沿用 windows_netsh.go 的 build*Args / netshRunner / commandRunner
+// 注入与接口名白名单防注入，不重写执行层；平台代码严格限定在 *_windows.go。
+package platform
+
+import (
+	"fmt"
+	"net"
+	"strings"
+	"sync"
+
+	"github.com/govpn/ocserv-go-client/logger"
+)
+
+// windowsPlanRoutes 按平台实例记录 ApplyPlan 添加的路由。
+// 不修改 windows.go 中已有的 addedRoutes（那是 Restore 的 v1.7 登记项），
+// 使 ClearPlan 与 Restore 职责分离、各自幂等。
+var windowsPlanRoutes sync.Map // map[*windowsPlatform][]routeSpec
+
+func (p *windowsPlatform) planRoutes() []routeSpec {
+	if v, ok := windowsPlanRoutes.Load(p); ok {
+		return v.([]routeSpec)
+	}
+	return nil
+}
+
+func (p *windowsPlatform) setPlanRoutes(routes []routeSpec) {
+	if len(routes) == 0 {
+		windowsPlanRoutes.Delete(p)
+		return
+	}
+	windowsPlanRoutes.Store(p, routes)
+}
+
+// deleteRouteSpec 逆序删除单条 netsh 路由；构造失败视为无需清理。
+func (p *windowsPlatform) deleteRouteSpec(rs routeSpec) error {
+	via := ""
+	if rs.Via != nil && rs.Via.To4() != nil {
+		via = rs.Via.To4().String()
+	}
+	args := buildRouteArgs("delete", rs.Dest.String(), rs.OnInterface, via)
+	if args == nil {
+		return nil
+	}
+	return p.runNetsh(p.netshRunnerOrDefault(), args...)
+}
+
+// addPlanRoute 添加一条策略路由并压入 undo 闭包；仅成功项进入 added。
+func (p *windowsPlatform) addPlanRoute(dest net.IPNet, iface, via string,
+	added *[]routeSpec, undo *[]func() error) error {
+	args := buildRouteArgs("add", dest.String(), iface, via)
+	if args == nil {
+		return fmt.Errorf("%w: 构造策略路由命令失败（dest=%s iface=%q）", ErrTunnelSetup, dest.String(), iface)
+	}
+	if err := p.runNetsh(p.netshRunnerOrDefault(), args...); err != nil {
+		return err
+	}
+	rs := routeSpec{Dest: dest, Via: net.ParseIP(via), OnInterface: iface}
+	*added = append(*added, rs)
+	*undo = append(*undo, func() error { return p.deleteRouteSpec(rs) })
+	return nil
+}
+
+// rollbackPlanRoutes 逆序撤销新计划，单项失败仅告警并继续。
+func (p *windowsPlatform) rollbackPlanRoutes(undo []func() error) {
+	for i := len(undo) - 1; i >= 0; i-- {
+		if err := undo[i](); err != nil {
+			logger.WithStage(logger.StageTUN).Warnf("Windows 策略路由回滚失败: %v", err)
+		}
+	}
+}
+
+// parseSSHPeers 从 `netstat -ano -p tcp` 输出解析已建立的 SSH 会话对端 IPv4。
+// 纯文本解析、可离线单测；只认 TCP/ESTABLISHED/:22，忽略 IPv6 与非法行。
+func parseSSHPeers(output string) []net.IP {
+	var out []net.IP
+	seen := make(map[string]bool)
+	for _, line := range strings.Split(output, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 4 || !strings.EqualFold(fields[0], "TCP") ||
+			!strings.EqualFold(fields[3], "ESTABLISHED") {
+			continue
+		}
+		local, lport, err1 := net.SplitHostPort(fields[1])
+		remote, rport, err2 := net.SplitHostPort(fields[2])
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		peer := ""
+		switch {
+		case rport == "22":
+			peer = remote
+		case lport == "22":
+			peer = local
+		default:
+			continue
+		}
+		ip := net.ParseIP(peer)
+		if ip == nil || ip.To4() == nil || ip.IsUnspecified() {
+			continue
+		}
+		key := ip.To4().String()
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, ip.To4())
+	}
+	return out
+}
+
+// ApplyPlan 降级应用计划：先加新路由，成功后删除旧计划（先加后删）；失败逆序回滚。
+func (p *windowsPlatform) ApplyPlan(plan *RoutePlan) error {
+	if plan == nil {
+		return fmt.Errorf("策略路由: 计划为空")
+	}
+	if err := validateInterfaceName(p.devName); err != nil {
+		return fmt.Errorf("策略路由: TUN 未就绪: %w", err)
+	}
+
+	var added []routeSpec
+	var undo []func() error
+	fail := func(err error) error {
+		p.rollbackPlanRoutes(undo)
+		return err
+	}
+
+	// 物理网关与原接口优先用 ConfigureAddress 缓存，否则重新只读发现。
+	gw, iface := p.excludedGW, p.excludedIface
+	if plan.DefaultRoute != nil && (gw == nil || iface == "") {
+		if foundGW, foundIface, e := findPhysicalGateway(p.netshRunnerOrDefault()); e == nil {
+			if gw == nil {
+				gw = foundGW
+			}
+			if iface == "" {
+				iface = foundIface
+			}
+		} else {
+			logger.WithStage(logger.StageTUN).Warnf("未找到物理网关，global 降级可能无法保护 DTLS/SSH: %v", e)
+		}
+	}
+
+	// 1) 主表默认路由（仅 Windows global 降级计划非空）+ 网关 /32 例外，防“建连即断网”。
+	if plan.DefaultRoute != nil && isDefaultIPv4Route(plan.DefaultRoute.Dest) {
+		if gw != nil && gw.To4() != nil && iface != "" {
+			gwNet := net.IPNet{IP: gw.To4(), Mask: net.CIDRMask(32, 32)}
+			if err := p.addPlanRoute(gwNet, iface, "", &added, &undo); err != nil {
+				return fail(fmt.Errorf("添加网关例外路由失败: %w", err))
+			}
+		}
+		if err := p.addPlanRoute(plan.DefaultRoute.Dest, p.devName, "", &added, &undo); err != nil {
+			return fail(fmt.Errorf("添加默认路由失败: %w", err))
+		}
+
+		// SSH 对端 /32 钉住原网关：只保护当前已建立会话，
+		// 无法覆盖全部 SSH 回包，页面必须标注该限制。
+		if gw != nil && gw.To4() != nil && iface != "" {
+			out, e := p.commandRunnerOrDefault()("netstat", "-ano", "-p", "tcp")
+			if e != nil {
+				logger.WithStage(logger.StageTUN).Warnf("读取 SSH 会话失败，跳过对端钉住: %v", e)
+			} else {
+				for _, peer := range parseSSHPeers(string(out)) {
+					peerNet := net.IPNet{IP: peer, Mask: net.CIDRMask(32, 32)}
+					if err := p.addPlanRoute(peerNet, iface, gw.To4().String(), &added, &undo); err != nil {
+						logger.WithStage(logger.StageTUN).Warnf("SSH 对端 %s 钉住失败: %v", peer, err)
+					}
+				}
+			}
+		}
+	}
+
+	// 2) LAN / 其它例外走原物理网关。
+	for _, r := range plan.ExcludeRoutes {
+		via := ""
+		if r.Via != nil && r.Via.To4() != nil {
+			via = r.Via.To4().String()
+		} else if gw != nil && gw.To4() != nil {
+			via = gw.To4().String()
+		}
+		targetIface := p.devName
+		if via != "" && iface != "" {
+			targetIface = iface
+		}
+		if err := p.addPlanRoute(r.Dest, targetIface, via, &added, &undo); err != nil {
+			return fail(fmt.Errorf("添加例外路由 %s 失败: %w", r.Dest.String(), err))
+		}
+	}
+
+	// 3) 具体网段走 TUN；默认路由二次拦截（H1 红线）。
+	for _, r := range plan.TunnelRoutes {
+		if isDefaultIPv4Route(r.Dest) {
+			logger.WithStage(logger.StageTUN).Warnf("拒绝将默认路由 %s 加入主表（策略路由执行层二次防护）", r.Dest.String())
+			continue
+		}
+		via := ""
+		if r.Via != nil && r.Via.To4() != nil {
+			via = r.Via.To4().String()
+		}
+		if err := p.addPlanRoute(r.Dest, p.devName, via, &added, &undo); err != nil {
+			return fail(fmt.Errorf("添加隧道路由 %s 失败: %w", r.Dest.String(), err))
+		}
+	}
+
+	// 4) 先加后删：新计划已生效，再删除旧计划；清理失败保留旧项供 ClearPlan 重试。
+	old := p.planRoutes()
+	p.setPlanRoutes(append(old, added...))
+	for _, rs := range old {
+		if err := p.deleteRouteSpec(rs); err != nil {
+			logger.WithStage(logger.StageTUN).Warnf("旧策略路由清理失败，保留并存待下次清理: %v", err)
+		} else {
+			p.setPlanRoutes(removeRouteSpec(p.planRoutes(), rs))
+		}
+	}
+	logger.WithStage(logger.StageTUN).Infof("Windows 策略路由已应用（降级模式）mode=%q routes=%d", plan.RequestedMode, len(added))
+	return nil
+}
+
+// removeRouteSpec 按 Dest+Iface+Via 移除一条记录，避免误删同目标的其它路由。
+func removeRouteSpec(routes []routeSpec, target routeSpec) []routeSpec {
+	out := make([]routeSpec, 0, len(routes))
+	for _, rs := range routes {
+		if rs.Dest.String() == target.Dest.String() && rs.OnInterface == target.OnInterface && rs.Via.Equal(target.Via) {
+			continue
+		}
+		out = append(out, rs)
+	}
+	return out
+}
+
+// ClearPlan 幂等清理 Windows 降级策略路由；与 Restore 互不干扰。
+func (p *windowsPlatform) ClearPlan() error {
+	routes := p.planRoutes()
+	var firstErr error
+	for i := len(routes) - 1; i >= 0; i-- {
+		if err := p.deleteRouteSpec(routes[i]); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	p.setPlanRoutes(nil)
+	return firstErr
+}
+
+// Capability 明确上报 Windows 无源选路、无法热切换 global。
+func (p *windowsPlatform) Capability() PlatformCapability {
+	return PlatformCapability{
+		SourceBasedRouting: false,
+		CanHotSwitchGlobal: false,
+		Note: "Windows 无 source-based routing：global 降级为主表默认路由 + 网关/LAN/SSH 对端例外，" +
+			"无法完全保护 SSH 回包，建议物理控制台操作",
+	}
+}
+
+// 编译期断言：windowsPlatform 额外满足可选 PlatformExecutor 接口。
+var _ PlatformExecutor = (*windowsPlatform)(nil)

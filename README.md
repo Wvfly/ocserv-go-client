@@ -167,3 +167,59 @@ CONNECT 默认走 `/CSCOSSLC/tunnel`，若服务端只认根路径会自动回�
 - **Windows 适配器残留**：断开只关句柄、不卸载驱动，正常重复连接会复用同名适配器；
   任务管理器强杀等异常终止可能遗留适配器对象，可按 `README-Windows.txt` 用 `devmgmt.msc` / `pnputil` 手工清理。
 - **Windows DNS 搜索域**：服务端下发的 search domain 无法通过 netsh 设置，已忽略（Debug 日志提示）；仅 IPv4 full tunnel。
+
+
+## v1.8 后台守护与内置 Web 管理页
+
+### 后台运行（Linux / Windows）
+
+```bash
+# Linux：父进程启动后立即返回，子进程脱离终端常驻；-D 默认开启内置 Web
+govpn connect -s vpn.example.com -u alice --password-stdin -D
+
+# 前台也开 Web；-d（debug）与 -D（daemon）大小写区分、可同时用
+govpn connect -s vpn.example.com -u alice --password-stdin --web -d
+
+# 关闭 Web / 自定义监听
+govpn connect -s ... -u alice --password-stdin -D --web=false
+govpn connect -s ... -u alice --password-stdin -D --listen 127.0.0.1 --port 9000
+```
+
+Linux 也推荐直接用 systemd（govpn.service，Type=simple 跑前台，journald 收日志）；
+检测到 INVOCATION_ID 时 -D 会被自动忽略，避免双重脱离。Windows 的 -D 是降级实现
+（DETACHED 自重启），生产服务化能力列入 P1。
+
+### Web 管理页
+
+默认 http://127.0.0.1:8300/ ，页面与连接同进程，单二进制内联（go:embed），无外部资源。
+页面可查看连接状态/流量曲线、切换四种路由策略、增删路由并即时看到应用状态。
+
+token 注入优先级：GOVPN_WEB_TOKEN（推荐） > GVPN_TOKEN（兼容别名） >
+--token-file（0600 文件） > --token（明文，会出现在进程列表，仅用于排障）。
+
+```bash
+GOVPN_WEB_TOKEN=s3cr3t govpn connect -s ... -u alice --password-stdin -D
+govpn connect -s ... -u alice --password-stdin -D --token-file /etc/govpn/token
+```
+
+- 未配置 token 时接口免鉴权；只要监听非回环地址就必须配置 token，否则拒绝启动。
+- 登录后使用 Bearer Header（主）或 httpOnly Cookie；接口统一 code/data/message 信封。
+- 管理接口有令牌桶限流（默认 60 req/min/IP）；不提供 HTTPS，远程访问请前置反代或 SSH 隧道。
+
+### 路由策略（--route-mode）
+
+| 模式 | 行为 | SSH 风险 |
+| --- | --- | --- |
+| tunnel_only（默认，等价 v1.7） | 只把服务端下发网段写入隧道 | 低 |
+| custom | 以上者为起点，页面可增删具体网段 | 低 |
+| global | Linux 用 ip rule + 独立 table 按源选路，主表默认路由不动 | 高危：页面二次确认；服务端 /32 只保护控制通道，不保护 SSH 回包 |
+| global_exclude_lan | 在 global 基础上把 RFC1918 三段钉住物理网卡 | 中高危：SSH 来源需在例外列表内 |
+
+红线：非 global 策略永不产生 0.0.0.0/0；AddRoutes 会拦截服务端误下发的裸默认路由。
+Windows 无按源选路能力，global 类降级为主表默认路由 + 网关/LAN/SSH 对端例外，
+页面标注无法完全保护 SSH 回包，请仅在物理控制台旁操作。
+
+### 服务化骨架
+
+govpn service install/start/stop/run 已注册但为 P1 骨架：非 Windows 返回平台不支持提示，
+Windows 返回未启用提示（svc.Run/Execute 骨架已编译通过）。Linux 请用 -D 或 systemd。

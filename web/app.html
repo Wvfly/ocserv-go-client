@@ -794,6 +794,8 @@
       $("vUp").textContent = u.toFixed(2);
     }
     lastRX = rx; lastTX = tx; lastSample = now;
+    // 采样后必须重绘，否则数字更新但折线不画（历史显示层 bug：只更新 vDown/vUp 而未刷新 SVG points）。
+    renderCharts();
     setChartsFrozen(false);
   }
   function setChartsFrozen(f){

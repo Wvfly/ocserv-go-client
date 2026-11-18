@@ -46,6 +46,11 @@ type windowsPlatform struct {
 	// 注入点：单测替换 runner/cmdRunner 即可离线覆盖全部 netsh/ipconfig 行为。
 	runner    netshRunner
 	cmdRunner commandRunner
+
+	// applyWarnings 记录最近一次 ApplyPlan 的降级原因（如网关例外路由加不上）。
+	// 由 policy 层经可选 ApplyWarner 接口读取，用于把状态标为 partial 而非谎报成功。
+	warnMu        sync.Mutex
+	applyWarnings []string
 }
 
 // newPlatform 由 platform.go 的 New() 经 build tag 调用。
@@ -275,5 +280,30 @@ func (p *windowsPlatform) Restore() error {
 	return firstErr
 }
 
+// recordWarning 追加一条策略降级警告；仅在 ApplyPlan 内调用，由 warnMu 保护。
+func (p *windowsPlatform) recordWarning(format string, args ...any) {
+	p.warnMu.Lock()
+	defer p.warnMu.Unlock()
+	p.applyWarnings = append(p.applyWarnings, fmt.Sprintf(format, args...))
+}
+
+// clearWarnings 在每次 ApplyPlan 开始时清空上一轮警告，防止 partial 原因跨轮残留。
+func (p *windowsPlatform) clearWarnings() {
+	p.warnMu.Lock()
+	defer p.warnMu.Unlock()
+	p.applyWarnings = nil
+}
+
+// ApplyWarnings 实现可选 platform.ApplyWarner 接口：返回最近一次应用的降级原因副本。
+// 返回副本而非内部切片，避免 policy 层读取后被并发写入污染。
+func (p *windowsPlatform) ApplyWarnings() []string {
+	p.warnMu.Lock()
+	defer p.warnMu.Unlock()
+	return append([]string(nil), p.applyWarnings...)
+}
+
 // 编译期断言：保留原桩的断言，接口漂移由编译器发现。
-var _ Platform = (*windowsPlatform)(nil)
+var (
+	_ Platform    = (*windowsPlatform)(nil)
+	_ ApplyWarner = (*windowsPlatform)(nil)
+)

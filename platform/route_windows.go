@@ -127,6 +127,8 @@ func (p *windowsPlatform) ApplyPlan(plan *RoutePlan) error {
 	if err := validateInterfaceName(p.devName); err != nil {
 		return fmt.Errorf("策略路由: TUN 未就绪: %w", err)
 	}
+	// 每轮应用先清空降级警告，避免上一轮的 partial 原因残留到本轮。
+	p.clearWarnings()
 
 	var added []routeSpec
 	var undo []func() error
@@ -155,7 +157,15 @@ func (p *windowsPlatform) ApplyPlan(plan *RoutePlan) error {
 		if gw != nil && gw.To4() != nil && iface != "" {
 			gwNet := net.IPNet{IP: gw.To4(), Mask: net.CIDRMask(32, 32)}
 			if err := p.addPlanRoute(gwNet, iface, "", &added, &undo); err != nil {
-				return fail(fmt.Errorf("添加网关例外路由失败: %w", err))
+				// 网关 /32 是“额外保护”而非策略主体：加不上不应回滚已成功的默认路由、
+				// 更不应把整个策略置 failed（旧行为会让页面谎报失败，且 global 完全未生效）。
+				// 这里降级为 warning + 继续，由 policy 层经 ApplyWarner 读走并置 StatusPartial，
+				// 如实表达“部分保护”。SSH 红线不回退：默认路由仍只由 DefaultRoute 承载，
+				// TunnelRoutes 中的 0.0.0.0/0 仍被下方的 H1 二次拦截拒绝。
+				msg := fmt.Sprintf("网关例外路由 %s 添加失败（接口 %s），SSH/DTLS 回包可能不受保护: %v",
+					gwNet.String(), iface, err)
+				p.recordWarning("%s", msg)
+				logger.WithStage(logger.StageTUN).Warnf("%s", msg)
 			}
 		}
 		if err := p.addPlanRoute(plan.DefaultRoute.Dest, p.devName, "", &added, &undo); err != nil {
@@ -255,7 +265,8 @@ func (p *windowsPlatform) Capability() PlatformCapability {
 	return PlatformCapability{
 		SourceBasedRouting: false,
 		CanHotSwitchGlobal: false,
-		Note: "Windows 无 source-based routing：global 降级为主表默认路由 + 网关/LAN/SSH 对端例外，" +
+		Note: "Windows 无 source-based routing：global 降级为主表默认路由 + 网关/LAN/SSH 对端例外；" +
+			"网关例外路由为 best-effort，失败时策略标记为部分保护(partial_reconnect)，" +
 			"无法完全保护 SSH 回包，建议物理控制台操作",
 	}
 }

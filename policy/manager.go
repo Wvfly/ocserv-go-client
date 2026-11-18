@@ -129,7 +129,19 @@ func (m *PolicyManager) applyLocked(ctx context.Context, p Policy) ApplyResult {
 	m.message = "策略已应用"
 	m.needReconnect = plan.NeedReconnect
 	m.lastPlan = &plan
-	if plan.NeedReconnect || (IsGlobalMode(next.Mode) && !capability.CanHotSwitchGlobal) {
+
+	// 执行器可在“核心路由已落地、个别保护性路由降级失败”时上报警告。
+	// 此时如实标为 StatusPartial 并在 message 中给出具体原因：既不谎报 applied，
+	// 也不因单点失败整体回滚置 failed（页面需表达“部分保护”而非完全失败/完全成功）。
+	var warnings []string
+	if warner, ok := m.exec.(platform.ApplyWarner); ok {
+		warnings = warner.ApplyWarnings()
+	}
+	if len(warnings) > 0 {
+		m.status = StatusPartial
+		m.message = "策略已部分应用: " + strings.Join(warnings, "；")
+		m.needReconnect = true
+	} else if plan.NeedReconnect || (IsGlobalMode(next.Mode) && !capability.CanHotSwitchGlobal) {
 		m.status = StatusPartial
 		m.message = "策略已应用，但当前平台能力不足，需重连且 SSH 回包可能无法完全保护"
 		m.needReconnect = true

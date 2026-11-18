@@ -13,6 +13,9 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
+
+	"golang.org/x/text/encoding/simplifiedchinese"
 
 	"github.com/govpn/ocserv-go-client/logger"
 )
@@ -51,6 +54,65 @@ func quoted(name string) string { return `"` + name + `"` }
 // named 返回 netsh 的 name="..." 形式参数。
 func named(name string) string { return `name="` + name + `"` }
 
+// isInterfaceIndex 判断 name 是否为纯数字的接口索引。
+//
+// netsh 的 route 子命令对 interface 参数有两种写法：
+//   - 接口名（含字母/空格）：必须加双引号，如 "Ethernet 2"；
+//   - 接口索引（纯数字，来自 `netsh interface ipv4 show interfaces` 的 Idx 列）：必须裸写，如 6。
+//
+// 给索引加引号会让 netsh 去找名为 "6" 的适配器并报“找不到接口”(exit 1)。
+// 现场 global_exclude_lan 失败正是 `add route 10.88.36.1/32 "6"` 触发此问题。
+func isInterfaceIndex(name string) bool {
+	if name == "" {
+		return false
+	}
+	for _, c := range name {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// interfaceArg 按 netsh 语义生成接口参数：索引裸写、名称加引号。
+// 纯数字是 netsh 保留给索引的语法，与用户给网卡起名 "6" 的极端情况语义一致。
+func interfaceArg(name string) string {
+	if isInterfaceIndex(name) {
+		return name
+	}
+	return quoted(name)
+}
+
+// decodeConsoleOutput 把 Windows 控制台命令输出转成可读 UTF-8 文本。
+//
+// 中文 Windows 的 netsh/ipconfig 输出是 GBK(CP936)，直接 string([]byte) 会乱码，
+// 排障时看不出“对象已存在 / 找不到接口”等真实原因。
+// 注意：不能用 utf8.Valid 做“已是 UTF-8 就跳过”的判断——相当一部分 GBK 双字节
+// 序列碰巧满足 UTF-8 编码规则，会被误判为合法 UTF-8 而跳过解码、继续乱码。
+// 因此这里只对纯 ASCII 直通；凡含非 ASCII 字节一律按 GBK 解码（netsh 是传统
+// 控制台程序，跟随系统 ACP，中文系统即 CP936）。解码失败降级原文，不改变错误链。
+func decodeConsoleOutput(b []byte) string {
+	s := strings.TrimSpace(string(b))
+	if s == "" || isASCII(s) {
+		return s
+	}
+	decoded, err := simplifiedchinese.GBK.NewDecoder().Bytes([]byte(s))
+	if err != nil || !utf8.Valid(decoded) {
+		return s
+	}
+	return string(decoded)
+}
+
+// isASCII 判断文本是否全为 7 位 ASCII（含空串）。
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
 // maskString 把 net.IPMask 规范成点分十进制掩码（4 字节掩码可正确转成 255.255.255.0）。
 func maskString(mask net.IPMask) string {
 	if v4 := net.IP(mask).To4(); v4 != nil {
@@ -83,13 +145,14 @@ func buildSetMetricArgs(name string) []string {
 	return []string{"interface", "ipv4", "set", "interface", quoted(name), "metric=1"}
 }
 
-// buildRouteArgs: netsh interface ipv4 {add|delete} route CIDR "iface" [via]
+// buildRouteArgs: netsh interface ipv4 {add|delete} route CIDR <iface> [via]
 // via 为空表示 on-link（无下一跳），用于网关例外与直连路由。
+// 接口索引（纯数字）裸写、接口名加引号，详见 interfaceArg 注释。
 func buildRouteArgs(verb, cidr, name, via string) []string {
 	if (verb != "add" && verb != "delete") || !validIfaceName.MatchString(name) || cidr == "" {
 		return nil
 	}
-	args := []string{"interface", "ipv4", verb, "route", cidr, quoted(name)}
+	args := []string{"interface", "ipv4", verb, "route", cidr, interfaceArg(name)}
 	if via != "" {
 		args = append(args, via)
 	}
@@ -155,10 +218,12 @@ func (p *windowsPlatform) runNetsh(r netshRunner, args ...string) error {
 	}
 	out, err := r(args...)
 	joined := strings.Join(args, " ")
+	// 中文系统 netsh 输出为 GBK，先解码再拼错误，避免排障时看到乱码。
+	text := decodeConsoleOutput(out)
 	if err != nil {
-		return fmt.Errorf("%w: netsh %s 失败: %v, output=%s", ErrTunnelSetup, joined, err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("%w: netsh %s 失败: %v, output=%s", ErrTunnelSetup, joined, err, text)
 	}
-	logger.WithStage(logger.StageTUN).Debugf("netsh %s -> %s", joined, strings.TrimSpace(string(out)))
+	logger.WithStage(logger.StageTUN).Debugf("netsh %s -> %s", joined, text)
 	return nil
 }
 
@@ -166,7 +231,7 @@ func (p *windowsPlatform) runNetsh(r netshRunner, args ...string) error {
 func (p *windowsPlatform) flushDNS() error {
 	out, err := p.commandRunnerOrDefault()("ipconfig", "/flushdns")
 	if err != nil {
-		return fmt.Errorf("%w: ipconfig /flushdns 失败: %v, output=%s", ErrTunnelSetup, err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("%w: ipconfig /flushdns 失败: %v, output=%s", ErrTunnelSetup, err, decodeConsoleOutput(out))
 	}
 	return nil
 }

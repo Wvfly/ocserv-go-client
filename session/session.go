@@ -62,6 +62,10 @@ type Session struct {
 	connTunnel string
 	connMTU    int
 	connStart  time.Time
+
+	// forwarder 持有当前转发器实例，供 Snapshot 实时读取累计流量字节数。
+	// 用 atomic.Pointer 保护：内置 Web 的 goroutine 可能在 Connect 赋值前就读取快照。
+	forwarder atomic.Pointer[tunnel.Forwarder]
 }
 
 // 编译期断言：Session 满足 Web 的依赖倒置接口（Web 不反向依赖 Session）。
@@ -75,8 +79,9 @@ func New(cfg *config.Config) *Session { return &Session{cfg: cfg} }
 
 // ---- web.StateProvider 实现：进程内快照，零 IPC ----
 
-// publishSnapshot 发布连接快照（由 Connect 单写）；流量字节计数 forwarder 暂未提供，
-// 按架构约定先写零值并在注释标注，避免为本期改动 forwarder 的读写热路径。
+// publishSnapshot 发布连接快照（由 Connect 单写）。
+// 流量字节计数是实时累计值，不在快照里固化：由 Snapshot() 每次读取时从
+// forwarder.Stats() 取最新值，避免策略切换/连接建立等 publish 时机导致计数滞后。
 func (s *Session) publishSnapshot(connected bool) {
 	if s == nil {
 		return
@@ -88,8 +93,8 @@ func (s *Session) publishSnapshot(connected bool) {
 		LocalIP:     s.connLocal,
 		Tunnel:      s.connTunnel,
 		MTU:         s.connMTU,
-		RXBytes:     0, // forwarder 当前无字节计数；按架构约定先写零值，不改其热路径
-		TXBytes:     0,
+		RXBytes:     0, // 占位：实时值由 Snapshot() 从 forwarder.Stats() 覆盖
+		TXBytes:     0, // 占位：同上
 		Mode:        view.Mode,
 		ApplyStatus: view.ApplyStatus,
 		Routes:      view.Rules,
@@ -109,6 +114,11 @@ func (s *Session) Snapshot() model.WebStatus {
 	}
 	if st.Connected && !s.connStart.IsZero() {
 		st.UptimeSec = int64(time.Since(s.connStart).Seconds())
+	}
+	// 流量计数持续增长，每次 GET /api/status 都从 forwarder 读最新累计值：
+	// 不依赖 publishSnapshot 的时机（它可能早于转发器创建，也不会随流量刷新）。
+	if fw := s.forwarder.Load(); fw != nil {
+		st.RXBytes, st.TXBytes = fw.Stats()
 	}
 	return st
 }
@@ -444,6 +454,8 @@ func (s *Session) Connect(ctx context.Context) error {
 	defer s.stopSignals()
 
 	forwarder := tunnel.NewForwarder(s.tun, s.data, s.control, tc.DPDInterval)
+	// 登记到 Session，使 Web 每次取快照都能读到实时累计字节数。
+	s.forwarder.Store(forwarder)
 	logger.WithStage(logger.StageSession).Infof("已连接（%s），数据通道 %s", st.Server, s.data.Kind())
 	err = forwarder.Run(runCtx)
 	if err != nil {
@@ -491,7 +503,19 @@ func (s *Session) stopSignals() {
 // Close 是唯一的资源清理入口，幂等；逆序清理状态/转发资源/网络配置/连接。
 func (s *Session) Close() error {
 	s.closeOnce.Do(func() {
-		// 追加：先发布断开态快照，页面下一次轮询即可看到（不影响既有清理顺序）。
+		// 断线归零：先清空 forwarder 指针，再发布 connected=false 快照。
+		// 顺序很关键——Snapshot() 仅在 forwarder 非 nil 时才用实时 Stats() 覆盖
+		// 快照中的流量占位值：
+		//   · 若「先 publish 再清空」，存在一个窗口：读者取到 connected=false 的
+		//     新快照（rx/tx=0），却从尚未清空的 forwarder 读到上次会话的累计流量，
+		//     页面断线后仍显示非 0（QA 观察项）。
+		//   · 若「先清空再 publish」，一旦 Store(nil) 落地，后续任何 Snapshot()
+		//     的 forwarder.Load() 必为 nil，不会再用实时值覆盖；而拿到非 nil
+		//     forwarder 的读者必然读到的是旧的 connected=true 快照。由此保证
+		//     「connected=false ⟹ 流量为 0」。最坏只是清空后、publish 前短暂出现
+		//     connected=true 且流量为 0，稳态（Close 返回后）必然归零。
+		s.forwarder.Store(nil)
+		// 发布断开态快照，页面下一次轮询即可看到（不影响既有清理顺序）。
 		s.publishSnapshot(false)
 		if s.cancel != nil {
 			s.cancel()

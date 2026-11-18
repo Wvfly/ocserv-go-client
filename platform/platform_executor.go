@@ -40,3 +40,17 @@ func AsExecutor(pf any) (PlatformExecutor, bool) {
 	exec, ok := pf.(PlatformExecutor)
 	return exec, ok
 }
+
+// ApplyWarner 是 PlatformExecutor 的**可选**扩展接口。
+//
+// 背景：Windows 降级 global 计划里，物理网关 /32 例外路由属于“额外保护”，
+// 加不上不应让整个策略回滚置 failed（否则默认路由也没落地，页面谎报失败）。
+// 实现方在 ApplyPlan 部分成功时通过本接口上报降级原因，策略层据此把状态
+// 标为 StatusPartial 并把原因展示到页面，如实表达“部分保护”而非谎报成功。
+//
+// 未实现该接口的执行器维持原有“全成功 / 全失败”语义，零回归。
+type ApplyWarner interface {
+	// ApplyWarnings 返回最近一次 ApplyPlan 产生的降级原因；空切片表示完全成功。
+	// 实现方须在每次 ApplyPlan 开始时清空，避免上一轮警告残留到本轮。
+	ApplyWarnings() []string
+}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/govpn/ocserv-go-client/cstp"
@@ -18,6 +19,12 @@ type Forwarder struct {
 	data    Tunnel
 	control Tunnel
 	dpd     time.Duration
+
+	// rxBytes/txBytes 是累计转发字节数，供 WebStatus 实时展示。
+	// 用 atomic.Uint64：uploop/downloop 单写、Web handler 多读，无需互斥锁；
+	// 只统计成功转发的 IP 包 payload，不含帧头与 DPD 控制帧。
+	rxBytes atomic.Uint64 // 下行：隧道 → TUN（下载）
+	txBytes atomic.Uint64 // 上行：TUN → 隧道（上传）
 }
 
 // NewForwarder 构造转发器。data 为数据通道（CSTP 或 DTLS），control 恒为 CSTP 控制通道；
@@ -27,6 +34,17 @@ func NewForwarder(tun platform.TUNDevice, data, control Tunnel, dpd time.Duratio
 		dpd = 30 * time.Second
 	}
 	return &Forwarder{tun: tun, data: data, control: control, dpd: dpd}
+}
+
+// Stats 返回自转发器启动以来的累计字节数。
+// rx 为下行（隧道 → TUN，即下载），tx 为上行（TUN → 隧道，即上传），
+// 与 WebStatus 的 rx_bytes/tx_bytes 语义一致；只统计成功转发的 IP payload，
+// 不含帧头与 DPD 控制帧。计数为原子值，Web handler 可并发读取。
+func (f *Forwarder) Stats() (rx, tx uint64) {
+	if f == nil {
+		return 0, 0
+	}
+	return f.rxBytes.Load(), f.txBytes.Load()
 }
 
 // Run 启动转发循环并阻塞，直到 ctx 取消或发生致命错误。
@@ -115,6 +133,9 @@ func (f *Forwarder) uploop(ctx context.Context, fatal func(error)) {
 			}
 			return
 		}
+		// 上行计数：TUN → 隧道 = 上传(tx)。仅 WriteFrame 成功后累加，
+		// 只计 IP payload 字节数 n，不含 CSTP/DTLS 帧头。
+		f.txBytes.Add(uint64(n))
 		logger.WithStage(logger.StageFWD).Debugf("上行 %d 字节 via %s", n, f.data.Kind())
 	}
 }
@@ -147,6 +168,9 @@ func (f *Forwarder) downloop(ctx context.Context, fatal func(error)) {
 				}
 				return
 			}
+			// 下行计数：隧道 → TUN = 下载(rx)。仅成功写入 TUN 后累加；
+			// 所有非 PktData 控制帧在上面已分流，绝不计入流量。
+			f.rxBytes.Add(uint64(len(frame.Payload)))
 			logger.WithStage(logger.StageFWD).Debugf("下行 %d 字节", len(frame.Payload))
 			continue
 		}

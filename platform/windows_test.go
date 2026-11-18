@@ -141,10 +141,11 @@ func TestBuildRouteArgs(t *testing.T) {
 	if !reflect.DeepEqual(withVia, wantVia) {
 		t.Fatalf("经网关路由参数不符\n got=%v\nwant=%v", withVia, wantVia)
 	}
+	// 数字接口索引必须裸写：netsh 把 "12" 当接口名（找不到），把 12 当索引。
 	noVia := buildRouteArgs("add", "192.168.1.1/32", "12", "")
-	wantNoVia := []string{"interface", "ipv4", "add", "route", "192.168.1.1/32", `"12"`}
+	wantNoVia := []string{"interface", "ipv4", "add", "route", "192.168.1.1/32", "12"}
 	if !reflect.DeepEqual(noVia, wantNoVia) {
-		t.Fatalf("直连例外路由参数不符\n got=%v\nwant=%v", noVia, wantNoVia)
+		t.Fatalf("网关例外路由（数字索引）参数不符\n got=%v\nwant=%v", noVia, wantNoVia)
 	}
 	def := buildRouteArgs("add", "0.0.0.0/0", "govpn0", "")
 	if len(def) != 6 || def[4] != "0.0.0.0/0" || def[5] != `"govpn0"` {
@@ -249,8 +250,8 @@ func TestWindowsAddRoutesGatewayException(t *testing.T) {
 	if len(calls) != 2 {
 		t.Fatalf("应产生 2 条 add route 调用，实际 %d: %v", len(calls), calls)
 	}
-	if calls[0] != `interface ipv4 add route 192.168.1.1/32 "12"` {
-		t.Fatalf("第一条应为 gw/32 走原接口的例外路由，实际: %s", calls[0])
+	if calls[0] != `interface ipv4 add route 192.168.1.1/32 12` {
+		t.Fatalf("第一条应为 gw/32 走原接口索引（裸写）的例外路由，实际: %s", calls[0])
 	}
 	if calls[1] != `interface ipv4 add route 0.0.0.0/0 "govpn0"` {
 		t.Fatalf("第二条应为默认路由走 TUN，实际: %s", calls[1])
@@ -287,7 +288,7 @@ func TestWindowsRestoreOrderAndIdempotent(t *testing.T) {
 	want := []string{
 		`interface ipv4 set dnsservers name="govpn0" dhcp`,
 		`ipconfig /flushdns`,
-		`interface ipv4 delete route 192.168.1.1/32 "12"`,
+		`interface ipv4 delete route 192.168.1.1/32 12`,
 		`interface ipv4 delete route 10.0.0.0/8 "govpn0"`,
 		`interface ipv4 set address name="govpn0" dhcp`,
 	}

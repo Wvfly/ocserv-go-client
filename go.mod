@@ -12,6 +12,7 @@ require (
 	github.com/vishvananda/netlink v1.2.1
 	golang.org/x/sys v0.26.0
 	golang.org/x/term v0.25.0
+	golang.org/x/text v0.13.0 // Windows netsh GBK(CP936) 错误输出解码为 UTF-8
 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2
 )
 

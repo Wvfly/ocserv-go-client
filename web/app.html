@@ -453,7 +453,7 @@
   const MAXPTS = 60;
   const G1 = {w:1000,h:160,left:44,right:8,top:8,bottom:20,max:8};
   const G2 = {w:1000,h:130,left:40,right:8,top:8,bottom:18,max:80};
-  const down = [], up = [];
+  const down = [], up = [], lat = [];
 
   function escapeHtml(s){
     return String(s == null ? "" : s).replace(/[&<>"']/g,
@@ -750,34 +750,62 @@
            px(g,arr.length-1,arr.length).toFixed(1)+","+y0;
   }
   function buildAxes(g, svg, host, ticks, xlabels){
+    // 延迟图量程自适应会重建坐标轴：先清掉本函数上次生成的网格线与标签，
+    // 否则每次扩容都叠加一套刻度。只删带 data-axis 标记的节点，曲线不受影响。
+    svg.querySelectorAll("line[data-axis]").forEach(el=>el.remove());
+    host.querySelectorAll("[data-axis]").forEach(el=>el.remove());
     ticks.forEach((t,i)=>{
       const y = py(g,t.v).toFixed(1);
       const ln = document.createElementNS(SVGNS,"line");
       ln.setAttribute("x1",g.left); ln.setAttribute("x2",g.w-g.right);
       ln.setAttribute("y1",y);     ln.setAttribute("y2",y);
       ln.setAttribute("class", i===ticks.length-1 ? "base-line":"grid-line");
+      ln.setAttribute("data-axis","1");
       svg.insertBefore(ln, svg.firstChild);
       const lab = document.createElement("div");
       lab.className="y-lab"; lab.textContent=t.label;
+      lab.setAttribute("data-axis","1");
       lab.style.top = py(g,t.v)+"px";
       host.appendChild(lab);
     });
     xlabels.forEach((s,i)=>{
       const lab=document.createElement("div");
       lab.className="x-lab"; lab.textContent=s;
+      lab.setAttribute("data-axis","1");
       lab.style.left = (px(g,i,xlabels.length)/g.w*100)+"%";
       host.appendChild(lab);
     });
+  }
+  // latencyTicks 按当前上限均分 4 档，生成与 initCharts 同风格的 Y 轴刻度。
+  function latencyTicks(max){
+    const q = max/4;
+    return [{v:max,label:String(max)},{v:q*3,label:String(q*3)},
+            {v:q*2,label:String(q*2)},{v:q,label:String(q)},{v:0,label:"0"}];
+  }
+  // ensureLatencyScale 在样本超过当前量程时按 80→160→320… 逐级抬高上限并重建刻度，
+  // 避免高延迟被 py() 的 clamp 削平到顶边。只升不降：历史样本仍在窗口内时缩小量程
+  // 会让旧点重新越界，反复伸缩也会造成刻度抖动。
+  function ensureLatencyScale(){
+    let peak = 0;
+    for(const v of lat){ if(v > peak) peak = v; }
+    let max = G2.max;
+    // 上限 102400ms > 服务端过滤阈值 60000ms，保证所有有效样本都能容纳。
+    while(peak > max && max < 102400) max *= 2;
+    if(max === G2.max) return;
+    G2.max = max;
+    const xt=["-60s","-45s","-30s","-15s","now"];
+    buildAxes(G2, $("svgLatency"), $("chartLatency"), latencyTicks(G2.max), xt);
   }
   function renderCharts(){
     $("lineDown").setAttribute("points", pts(G1,down));
     $("lineUp").setAttribute("points",   pts(G1,up));
     $("areaDown").setAttribute("points", area(G1,down));
     $("areaUp").setAttribute("points",   area(G1,up));
-    // 链路延迟暂无数据源：保留图表骨架但不绘制任何模拟曲线。
-    $("lineLat").setAttribute("points", "");
-    $("areaLat").setAttribute("points", "");
-    $("vLat").textContent = "—";
+    // 链路延迟来自 DPD 往返时间（status.latency_ms）：真实数据，不再写空。
+    ensureLatencyScale();
+    $("lineLat").setAttribute("points", pts(G2,lat));
+    $("areaLat").setAttribute("points", area(G2,lat));
+    $("vLat").textContent = lat.length ? lat[lat.length-1].toFixed(0) : "—";
   }
   function sampleTraffic(){
     if(!status || !status.connected){ setChartsFrozen(true); return; }
@@ -794,6 +822,13 @@
       $("vUp").textContent = u.toFixed(2);
     }
     lastRX = rx; lastTX = tx; lastSample = now;
+    // 链路延迟：只在拿到有效 DPD RTT（>0）时采样。0 表示尚无测量值，
+    // 若把 0 画成「0ms」会误导为链路完美，因此无数据时保持上次读数不变。
+    const latency = Number(status.latency_ms)||0;
+    if(latency > 0){
+      lat.push(latency);
+      if(lat.length>MAXPTS) lat.shift();
+    }
     // 采样后必须重绘，否则数字更新但折线不画（历史显示层 bug：只更新 vDown/vUp 而未刷新 SVG points）。
     renderCharts();
     setChartsFrozen(false);
@@ -801,7 +836,7 @@
   function setChartsFrozen(f){
     $("chartTrafficWrap").classList.toggle("frozen",f);
     $("chartLatencyWrap").classList.toggle("frozen",f);
-    $("monitorState").textContent = f ? "已暂停" : "采样中 · 2s（延迟暂无数据源）";
+    $("monitorState").textContent = f ? "已暂停" : "采样中 · 2s";
   }
   function initCharts(){
     const xt=["-60s","-45s","-30s","-15s","now"];

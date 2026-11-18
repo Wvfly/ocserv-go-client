@@ -54,6 +54,7 @@ type WebStatus struct {
 	UptimeSec   int64       `json:"uptime_sec"`
 	RXBytes     uint64      `json:"rx_bytes"`
 	TXBytes     uint64      `json:"tx_bytes"`
+	LatencyMS   uint64      `json:"latency_ms"` // 链路延迟：最近一次 DPD 往返时间（毫秒），0 表示暂无测量值
 	Mode        string      `json:"mode"`
 	ApplyStatus string      `json:"apply_status"`
 	Routes      []RouteView `json:"routes"`

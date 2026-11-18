@@ -89,8 +89,9 @@ func New(cfg *config.Config) *Session { return &Session{cfg: cfg} }
 // ---- web.StateProvider 实现：进程内快照，零 IPC ----
 
 // publishSnapshot 发布连接快照（由 Connect 单写）。
-// 流量字节计数是实时累计值，不在快照里固化：由 Snapshot() 每次读取时从
-// forwarder.Stats() 取最新值，避免策略切换/连接建立等 publish 时机导致计数滞后。
+// 流量字节计数与链路延迟是实时值，不在快照里固化：由 Snapshot() 每次读取时
+// 分别从 forwarder.Stats() 与 forwarder.LatencyMS() 取最新值，避免策略切换/
+// 连接建立等 publish 时机导致读数滞后。
 func (s *Session) publishSnapshot(connected bool) {
 	if s == nil {
 		return
@@ -109,6 +110,7 @@ func (s *Session) publishSnapshot(connected bool) {
 		MTU:         s.connMTU,
 		RXBytes:     0, // 占位：实时值由 Snapshot() 从 forwarder.Stats() 覆盖
 		TXBytes:     0, // 占位：同上
+		LatencyMS:   0, // 占位：实时值由 Snapshot() 从 forwarder.LatencyMS() 覆盖
 		Mode:        view.Mode,
 		ApplyStatus: view.ApplyStatus,
 		Routes:      s.annotateRouteActivity(view.Rules),
@@ -185,10 +187,13 @@ func (s *Session) Snapshot() model.WebStatus {
 	if st.Connected && !s.connStart.IsZero() {
 		st.UptimeSec = int64(time.Since(s.connStart).Seconds())
 	}
-	// 流量计数持续增长，每次 GET /api/status 都从 forwarder 读最新累计值：
-	// 不依赖 publishSnapshot 的时机（它可能早于转发器创建，也不会随流量刷新）。
+	// 流量计数持续增长、链路延迟随每次 DPD 响应更新，每次 GET /api/status
+	// 都从 forwarder 读最新值：不依赖 publishSnapshot 的时机（它可能早于转发器
+	// 创建，也不会随流量/心跳刷新）。forwarder 为 nil（未连接或 Close 已清空）
+	// 时保留快照占位 0，因此断线后延迟与流量一样天然归零。
 	if fw := s.forwarder.Load(); fw != nil {
 		st.RXBytes, st.TXBytes = fw.Stats()
+		st.LatencyMS = fw.LatencyMS()
 	}
 	return st
 }
@@ -583,8 +588,8 @@ func (s *Session) stopSignals() {
 func (s *Session) Close() error {
 	s.closeOnce.Do(func() {
 		// 断线归零：先清空 forwarder 指针，再发布 connected=false 快照。
-		// 顺序很关键——Snapshot() 仅在 forwarder 非 nil 时才用实时 Stats() 覆盖
-		// 快照中的流量占位值：
+		// 顺序很关键——Snapshot() 仅在 forwarder 非 nil 时才用实时 Stats()/
+		// LatencyMS() 覆盖快照中的流量与延迟占位值：
 		//   · 若「先 publish 再清空」，存在一个窗口：读者取到 connected=false 的
 		//     新快照（rx/tx=0），却从尚未清空的 forwarder 读到上次会话的累计流量，
 		//     页面断线后仍显示非 0（QA 观察项）。

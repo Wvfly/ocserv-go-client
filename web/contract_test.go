@@ -26,7 +26,7 @@ var forbiddenFieldReads = []forbiddenFieldRead{
 	{
 		name: "WebStatus 字段",
 		pattern: regexp.MustCompile(
-			`\bstatus\.(?:Connected|Server|LocalIP|Tunnel|MTU|UptimeSec|RXBytes|TXBytes|Mode|ApplyStatus|Routes)\b`),
+			`\bstatus\.(?:Connected|Server|LocalIP|Tunnel|MTU|UptimeSec|RXBytes|TXBytes|LatencyMS|Mode|ApplyStatus|Routes)\b`),
 	},
 	{
 		name:    "PolicyViewDTO 字段",
@@ -49,6 +49,7 @@ var requiredSnakeCaseFields = []string{
 	"status.uptime_sec",
 	"status.rx_bytes",
 	"status.tx_bytes",
+	"status.latency_ms",
 	"status.mode",
 	"status.apply_status",
 	"status.routes",

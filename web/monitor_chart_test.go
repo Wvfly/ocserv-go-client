@@ -74,3 +74,24 @@ func TestSampleTrafficRedrawsCharts(t *testing.T) {
 		t.Error("sampleTraffic() 函数体内未调用 renderCharts()：采样后必须重绘，否则数字更新但折线不画")
 	}
 }
+
+// TestLatencyChartUsesLiveDPDRTT 断言延迟图用后端 latency_ms 的真实数据绘制，
+// 而非写死空 points /「暂无数据源」；量程自适应与当前值读数一并守护。
+func TestLatencyChartUsesLiveDPDRTT(t *testing.T) {
+	html := readAppHTML(t)
+	for _, want := range []string{
+		"status.latency_ms",
+		"lat.push(latency)",
+		"pts(G2,lat)",
+		"area(G2,lat)",
+		"ensureLatencyScale()",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("app.html 缺少延迟真实数据链路 %q", want)
+		}
+	}
+	// 历史骨架里写死的占位文案不得残留（monitorState 与 renderCharts 注释各一处）。
+	if strings.Contains(html, "延迟暂无数据源") {
+		t.Error("app.html 仍保留「延迟暂无数据源」的写死逻辑")
+	}
+}

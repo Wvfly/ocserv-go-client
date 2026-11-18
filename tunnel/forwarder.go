@@ -25,6 +25,11 @@ import (
 // CSTP data" 并踢线（真实事故：切 global 后流量走隧道即断，tunnel_only 正常）。
 const maxIPPacketSize = cstp.MaxPayload
 
+// maxDPDRTTMS 是 DPD 往返时间的合理上限（毫秒）。超过此值视为异常样本
+// （系统时钟跳变、连接挂起后积压的迟到响应等）丢弃，避免页面显示荒谬读数。
+// 取 60s：远大于正常 RTT 与 DPD 周期，又不会让陈旧样本污染当前值。
+const maxDPDRTTMS int64 = 60000
+
 // Forwarder 负责 TUN 与隧道之间的双向帧转发与 DPD 心跳。
 type Forwarder struct {
 	tun     platform.TUNDevice
@@ -37,6 +42,14 @@ type Forwarder struct {
 	// 只统计成功转发的 IP 包 payload，不含帧头与 DPD 控制帧。
 	rxBytes atomic.Uint64 // 下行：隧道 → TUN（下载）
 	txBytes atomic.Uint64 // 上行：TUN → 隧道（上传）
+
+	// dpdSentAt 是最近一次成功发出的 DPD_OUT 请求时刻（UnixNano）。
+	// 0 表示当前没有在途请求；被 DPD_RESP 消费后立即清零，
+	// 保证一次发送最多计一次 RTT。
+	dpdSentAt atomic.Int64
+	// latencyMS 是最近一次有效 DPD 往返时间（毫秒），0 表示尚无测量值。
+	// 由读循环单写、Web handler 多读，无需互斥锁。
+	latencyMS atomic.Uint64
 }
 
 // NewForwarder 构造转发器。data 为数据通道（CSTP 或 DTLS），control 恒为 CSTP 控制通道；
@@ -57,6 +70,34 @@ func (f *Forwarder) Stats() (rx, tx uint64) {
 		return 0, 0
 	}
 	return f.rxBytes.Load(), f.txBytes.Load()
+}
+
+// LatencyMS 返回最近一次有效 DPD 往返时间（毫秒）；0 表示尚无测量值。
+// nil 安全：转发器尚未创建或已销毁时返回 0，便于 Session 直接读取。
+func (f *Forwarder) LatencyMS() uint64 {
+	if f == nil {
+		return 0
+	}
+	return f.latencyMS.Load()
+}
+
+// measureLatency 用一个服务端回送的 DPD_RESP 消费在途请求并计算往返时延。
+// 关键语义：只有 PktDPDResp(4) 才是「我们发出的 DPD_OUT 的响应」；
+// PktDPDOut(3) 是服务端主动探测，只能回响应，绝不参与计时。
+// 用 CAS 清零保证一次发送不会被多个响应重复计数。
+func (f *Forwarder) measureLatency() {
+	sentAt := f.dpdSentAt.Load()
+	if sentAt == 0 {
+		return // 无在途请求：迟到/重复响应或首包即 RESP，不产生读数
+	}
+	if !f.dpdSentAt.CompareAndSwap(sentAt, 0) {
+		return // 已被另一个响应消费
+	}
+	rttMS := time.Since(time.Unix(0, sentAt)).Milliseconds()
+	if rttMS <= 0 || rttMS > maxDPDRTTMS {
+		return // 异常样本丢弃，保留上一次有效读数
+	}
+	f.latencyMS.Store(uint64(rttMS))
 }
 
 // Run 启动转发循环并阻塞，直到 ctx 取消或发生致命错误。
@@ -220,8 +261,9 @@ func (f *Forwarder) controlLoop(ctx context.Context, fatal func(error)) {
 // 返回 true 表示本次处理触发了致命断开，调用方应立即退出读循环。
 //
 // 分发矩阵：
-//   - PktDPDOut(3)       → 回空 payload 的 DPD_RESP（走 CSTP 控制通道）
-//   - PktDPDResp(4)/7    → 忽略，不写 TUN、不回包
+//   - PktDPDOut(3)       → 回空 payload 的 DPD_RESP（走 CSTP 控制通道），不计 RTT
+//   - PktDPDResp(4)      → 消费在途 DPD_OUT 计算 RTT，不写 TUN、不回包
+//   - PktKeepalive(7)    → 忽略，不写 TUN、不回包
 //   - PktCompressed(8)   → fatal ErrCompressed（本期未协商压缩）
 //   - PktDisconn(5)/9    → fatal 服务端断开
 //   - default            → Warn 忽略，不强杀连接（对齐 openconnect unknown_pkt）
@@ -235,7 +277,11 @@ func (f *Forwarder) handleControl(frame *Frame, fatal func(error)) bool {
 			logger.WithStage(logger.StageFWD).Warnf("回复 DPD_RESP 失败: %v", err)
 		}
 		return false
-	case cstp.PktDPDResp, cstp.PktKeepalive:
+	case cstp.PktDPDResp:
+		// 服务端回送的 DPD 响应：用它测 RTT；不写 TUN、不回包。
+		f.measureLatency()
+		return false
+	case cstp.PktKeepalive:
 		logger.WithStage(logger.StageFWD).Debugf("忽略控制帧 type=0x%02x", frame.Type)
 		return false
 	case cstp.PktCompressed:
@@ -270,6 +316,9 @@ func (f *Forwarder) heartbeat(ctx context.Context, fatal func(error)) {
 				}
 				return
 			}
+			// 只在 DPD_OUT 写成功后记录时刻：失败的重传不应被当作一次探测起点。
+			// 复用现有心跳，不额外发包，也不改变 DPD 的收发语义。
+			f.dpdSentAt.Store(time.Now().UnixNano())
 			logger.WithStage(logger.StageFWD).Debugf("DPD 心跳已发送")
 		}
 	}

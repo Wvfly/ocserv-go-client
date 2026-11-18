@@ -226,10 +226,10 @@ func TestRestoreClosesTUNAndCollectsFirstError(t *testing.T) {
 		t.Fatalf("应返回首个错误（DNS），实际: %v", err)
 	}
 	wantTail := []string{
-		`interface ipv4 set dnsservers name="govpn0" dhcp`,
+		`interface ipv4 set dnsservers name="govpn0" source=dhcp`,
 		"ipconfig /flushdns",
 		`interface ipv4 delete route 10.0.0.0/8 "govpn0"`,
-		`interface ipv4 set address name="govpn0" dhcp`,
+		`interface ipv4 set address name="govpn0" source=dhcp`,
 		"session.end",
 		"adapter.close",
 	}
@@ -266,6 +266,54 @@ func TestNetshBuildersRejectInjectionAndIPv6(t *testing.T) {
 	}
 	if got := buildSetAddressArgs("govpn0", nil, net.CIDRMask(24, 32)); got != nil {
 		t.Errorf("nil 地址应被拒绝，实际: %v", got)
+	}
+}
+
+// ---------- 回归：DHCP 恢复命令必须带 source= 前缀（微软 netsh 语法） ----------
+
+// TestRestoreBuildersUseSourceDHCP 防止裸 dhcp 回归：微软 netsh 语法是
+// set dnsserver|set address [name=]X [source=]{dhcp|static ...}，官方示例
+// set dnsserver name="Local Area Connection" source=dhcp。裸 dhcp 会被当作
+// 文件名参数，报“文件名、目录名或卷标语法不正确”，导致断开连接时恢复失败。
+func TestRestoreBuildersUseSourceDHCP(t *testing.T) {
+	cases := []struct {
+		name string
+		got  []string
+		want []string
+	}{
+		{
+			name: "DNS恢复",
+			got:  buildRestoreDNSArgs("govpn0"),
+			want: []string{"interface", "ipv4", "set", "dnsservers", `name="govpn0"`, "source=dhcp"},
+		},
+		{
+			name: "地址恢复",
+			got:  buildRestoreAddressArgs("govpn0"),
+			want: []string{"interface", "ipv4", "set", "address", `name="govpn0"`, "source=dhcp"},
+		},
+		{
+			name: "含空格接口名",
+			got:  buildRestoreDNSArgs("Ethernet 2"),
+			want: []string{"interface", "ipv4", "set", "dnsservers", `name="Ethernet 2"`, "source=dhcp"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.got == nil {
+				t.Fatal("恢复命令构造器不应返回 nil")
+			}
+			if !reflect.DeepEqual(tc.got, tc.want) {
+				t.Fatalf("生成命令不符\n got=%v\nwant=%v", tc.got, tc.want)
+			}
+			// 显式校验：必须出现 source=dhcp，且不能以裸 dhcp 结尾。
+			joined := strings.Join(tc.got, " ")
+			if !strings.Contains(joined, "source=dhcp") {
+				t.Fatalf("缺少 source=dhcp: %s", joined)
+			}
+			if tc.got[len(tc.got)-1] == "dhcp" {
+				t.Fatalf("不应以裸 dhcp 结尾: %s", joined)
+			}
+		})
 	}
 }
 

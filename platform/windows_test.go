@@ -286,11 +286,11 @@ func TestWindowsRestoreOrderAndIdempotent(t *testing.T) {
 		t.Fatalf("Restore 失败: %v", err)
 	}
 	want := []string{
-		`interface ipv4 set dnsservers name="govpn0" dhcp`,
+		`interface ipv4 set dnsservers name="govpn0" source=dhcp`,
 		`ipconfig /flushdns`,
 		`interface ipv4 delete route 192.168.1.1/32 12`,
 		`interface ipv4 delete route 10.0.0.0/8 "govpn0"`,
-		`interface ipv4 set address name="govpn0" dhcp`,
+		`interface ipv4 set address name="govpn0" source=dhcp`,
 	}
 	if !reflect.DeepEqual(calls, want) {
 		t.Fatalf("Restore 逆序不符\n got=%v\nwant=%v", calls, want)

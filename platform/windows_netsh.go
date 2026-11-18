@@ -243,20 +243,27 @@ func buildDNSArgs(name string, servers []net.IP) [][]string {
 	return out
 }
 
-// buildRestoreAddressArgs: netsh interface ipv4 set address name="X" dhcp
+// buildRestoreAddressArgs: netsh interface ipv4 set address name="X" source=dhcp
+//
+// 微软语法为 set address [name=]X [source=]{dhcp|static ...}，source= 不可省略。
+// 裸写 dhcp 会被 netsh 当成路径参数解析，报“文件名、目录名或卷标语法不正确”。
 func buildRestoreAddressArgs(name string) []string {
 	if !validIfaceName.MatchString(name) {
 		return nil
 	}
-	return []string{"interface", "ipv4", "set", "address", named(name), "dhcp"}
+	return []string{"interface", "ipv4", "set", "address", named(name), "source=dhcp"}
 }
 
-// buildRestoreDNSArgs: netsh interface ipv4 set dnsservers name="X" dhcp
+// buildRestoreDNSArgs: netsh interface ipv4 set dnsservers name="X" source=dhcp
+//
+// 微软语法为 set dnsserver [name=]X [source=]{dhcp|static ...}，官方示例
+// set dnsserver name="Local Area Connection" source=dhcp。裸 dhcp 无 source= 时
+// 被当作文件名参数，导致断开连接时 DNS 恢复失败（exit 1）、非正常退出。
 func buildRestoreDNSArgs(name string) []string {
 	if !validIfaceName.MatchString(name) {
 		return nil
 	}
-	return []string{"interface", "ipv4", "set", "dnsservers", named(name), "dhcp"}
+	return []string{"interface", "ipv4", "set", "dnsservers", named(name), "source=dhcp"}
 }
 
 // netshRunnerOrDefault 返回执行器：优先注入的 runner，否则用真实 netsh。

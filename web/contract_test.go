@@ -35,7 +35,7 @@ var forbiddenFieldReads = []forbiddenFieldRead{
 	{
 		name: "RouteView 字段",
 		pattern: regexp.MustCompile(
-			`\b(?:r|rule|target|route)\.(?:CIDR|Via|Origin|Deleted)\b`),
+			`\b(?:r|rule|target|route)\.(?:CIDR|Via|Origin|Deleted|Active)\b`),
 	},
 }
 
@@ -59,6 +59,7 @@ var requiredSnakeCaseFields = []string{
 	"r.via",
 	"r.origin",
 	"r.deleted",
+	"r.active",
 }
 
 // readAppHTML 读取go:embed 同源的页面源文件；go test 的工作目录即包目录。

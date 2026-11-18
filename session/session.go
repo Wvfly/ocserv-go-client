@@ -66,6 +66,15 @@ type Session struct {
 	// forwarder 持有当前转发器实例，供 Snapshot 实时读取累计流量字节数。
 	// 用 atomic.Pointer 保护：内置 Web 的 goroutine 可能在 Connect 赋值前就读取快照。
 	forwarder atomic.Pointer[tunnel.Forwarder]
+
+	// ---- 逐条路由「真实生效」反查（展示层只读，不触碰路由增删逻辑）----
+	// routeInspector 可注入 mock；生产为 nil 时回退到从 s.pf 做可选接口断言。
+	routeInspector platform.RouteInspector
+	// activeCIDRs 是策略变更后反查系统路由表得到的 CIDR 集合缓存。
+	// Snapshot() 每次 GET /api/status 只读缓存，不重复跑 netsh / netlink。
+	activeCIDRsMu    sync.RWMutex
+	activeCIDRs      map[string]bool
+	activeCIDRsKnown bool // 是否至少成功查询过一次；false 时降级为乐观展示
 }
 
 // 编译期断言：Session 满足 Web 的依赖倒置接口（Web 不反向依赖 Session）。
@@ -87,6 +96,11 @@ func (s *Session) publishSnapshot(connected bool) {
 		return
 	}
 	view := s.policyView()
+	// 策略/路由变更后才反查系统路由表并缓存；断线快照不展示生效路由，跳过查询。
+	// 这样 Snapshot() 每次 GET /api/status（约 2 秒一次）只读缓存，不重复跑 netsh。
+	if connected {
+		s.refreshActiveCIDRs()
+	}
 	st := model.WebStatus{
 		Connected:   connected,
 		Server:      s.connServer,
@@ -97,9 +111,65 @@ func (s *Session) publishSnapshot(connected bool) {
 		TXBytes:     0, // 占位：同上
 		Mode:        view.Mode,
 		ApplyStatus: view.ApplyStatus,
-		Routes:      view.Rules,
+		Routes:      s.annotateRouteActivity(view.Rules),
 	}
 	s.snapshot.Store(st)
+}
+
+// refreshActiveCIDRs 在策略变更后反查系统 IPv4 路由表，整体替换缓存。
+// 只读查询：RouteInspector 只运行 show / dump 命令，绝不修改系统路由。
+// 能力缺失（平台未实现）或查询失败（返回 nil）时保留上一次成功结果；
+// 首次即失败则 activeCIDRsKnown 保持 false，由 annotateRouteActivity 乐观降级。
+func (s *Session) refreshActiveCIDRs() {
+	insp := s.routeInspector
+	if insp == nil {
+		insp, _ = platform.AsRouteInspector(s.pf)
+	}
+	if insp == nil {
+		return
+	}
+	cidrs := insp.ActiveRouteCIDRs()
+	if cidrs == nil {
+		return
+	}
+	s.activeCIDRsMu.Lock()
+	s.activeCIDRs = cidrs
+	s.activeCIDRsKnown = true
+	s.activeCIDRsMu.Unlock()
+}
+
+// cachedActiveCIDRs 返回缓存引用与是否曾成功查询过。
+// 返回的 map 由 inspector 一次性构造、之后只读，替换缓存时整体换引用，
+// 因此读者持旧引用也不会与写者产生数据竞争。
+func (s *Session) cachedActiveCIDRs() (map[string]bool, bool) {
+	s.activeCIDRsMu.RLock()
+	defer s.activeCIDRsMu.RUnlock()
+	return s.activeCIDRs, s.activeCIDRsKnown
+}
+
+// annotateRouteActivity 按缓存给每条路由打上真实生效标志，复制输入切片，
+// 不修改 PolicyManager 内部规则。
+//
+// 三态语义：
+//   - Deleted=true：本连接已移除，固定未生效（灰色），绝不拿系统查询结果覆盖；
+//   - 未成功查询过（能力缺失/失败）：乐观置 true，避免整表从「误报待应用」
+//     变成「误报未生效」——展示层宁可乐观；
+//   - 查询成功：map 中存在该 CIDR 才是已生效，与全局 apply_status 完全解耦。
+func (s *Session) annotateRouteActivity(rules []model.RouteView) []model.RouteView {
+	active, known := s.cachedActiveCIDRs()
+	routes := make([]model.RouteView, len(rules))
+	copy(routes, rules)
+	for i := range routes {
+		switch {
+		case routes[i].Deleted:
+			routes[i].Active = false
+		case !known:
+			routes[i].Active = true
+		default:
+			routes[i].Active = active[routes[i].CIDR]
+		}
+	}
+	return routes
 }
 
 // Snapshot 返回连接状态快照；uptime 在读取时按连接起点计算，无需轮询写入。

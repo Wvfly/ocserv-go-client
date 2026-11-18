@@ -31,11 +31,15 @@ type TunnelInfo struct {
 // Via 取值："tun"（走隧道）| "physical"（钉住原物理网卡）。
 // Origin 取值："server"（服务端下发）| "user"（用户增删）| "lan-exclude" | "ssh-pin"。
 // Deleted 表示服务端下发路由被用户标记删除：本连接移除，下次连接不再继承。
+// Active 表示反查系统路由表后确认这条路由真实存在（展示层逐条生效状态）。
+// 注意与策略整体 ApplyStatus 区分：Windows 降级 global 的 partial_reconnect
+// 只说明 SSH 回包保护不完整，路由本身可能已落地并能转发，此时 Active 仍应为 true。
 type RouteView struct {
 	CIDR    string `json:"cidr"`
 	Via     string `json:"via,omitempty"`
 	Origin  string `json:"origin,omitempty"`
 	Deleted bool   `json:"deleted,omitempty"`
+	Active  bool   `json:"active"`
 }
 
 // WebStatus 是 GET /api/status 的状态快照 DTO。

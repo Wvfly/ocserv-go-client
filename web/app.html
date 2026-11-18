@@ -222,6 +222,9 @@
   .ar-status .ar-dot{width:7px;height:7px;border-radius:50%;flex:0 0 auto;background:var(--green)}
   .ar-status.pending .ar-dot{background:var(--amber-warm)}
   .ar-status.pending{color:var(--amber-warm-d)}
+  /* 标记下次连接删除的路由：系统里已移除，灰色「未生效」，与「待应用」区分 */
+  .ar-status.inactive .ar-dot{background:var(--faint)}
+  .ar-status.inactive{color:var(--muted)}
   .del{background:transparent;border:1px solid transparent;color:var(--faint);cursor:pointer;
     font-size:12px;padding:3px 8px;border-radius:var(--radius-sm);transition:.15s}
   .del:hover{color:var(--red-d);background:var(--red-soft)}
@@ -644,20 +647,29 @@
       $("activeRouteCount").textContent = "已生效 0 条";
       return;
     }
-    const pending = status.apply_status === "partial_reconnect" || status.apply_status === "dirty";
+    // 逐条读后端反查系统路由表得到的 r.active，不再用全局 apply_status 推断每一行：
+    // Windows 降级 global 的 partial_reconnect 只表示 SSH 回包保护不完整，
+    // 路由本身已落地可转发，旧逻辑会把它误显示成「待应用」。
+    // 顶部 applyStateText 仍展示策略整体 apply_status，二者是不同概念，不要混淆。
+    // 顶部「已生效 N 条」按系统反查 active 且非删除统计，复用逐行 applied 口径，与每行状态保持一致。
+    let appliedCount = 0;
     routes.forEach(r=>{
       const label = originLabel(r.origin);
+      const removed = r.deleted === true;
+      const applied = !removed && r.active === true;
+      if(applied) appliedCount++;
+      const stateCls = removed ? " inactive" : (applied ? "" : " pending");
+      const stateText = removed ? "未生效" : (applied ? "已生效" : "待应用");
       const tr = document.createElement("tr");
       tr.innerHTML =
         '<td class="mono">'+escapeHtml(r.cidr)+'</td>'+
         '<td>'+escapeHtml(viaText(r))+'</td>'+
         '<td class="mono">'+escapeHtml(r.via === "physical" ? "物理网卡" : "govpn0")+'</td>'+
         '<td><span class="tag '+label.cls+'">'+escapeHtml(label.text)+'</span></td>'+
-        '<td><span class="ar-status'+(pending?" pending":"")+'"><span class="ar-dot"></span>'+
-          (pending?"待应用":"已生效")+'</span></td>';
+        '<td><span class="ar-status'+stateCls+'"><span class="ar-dot"></span>'+stateText+'</span></td>';
       body.appendChild(tr);
     });
-    $("activeRouteCount").textContent = "已生效 " + routes.length + " 条";
+    $("activeRouteCount").textContent = "已生效 " + appliedCount + " 条";
   }
 
   function selectStrategy(key){

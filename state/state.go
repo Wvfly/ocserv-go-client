@@ -1,0 +1,130 @@
+// Package state 管理连接状态文件的保存/读取/清理。
+// 仅依赖标准库，由 session 与 cmd 引用。
+package state
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/govpn/ocserv-go-client/logger"
+)
+
+// defaultStatePath 是默认状态文件路径。
+const defaultStatePath = "/run/govpn/state.json"
+
+// ErrNotFound 表示状态文件不存在（未连接）。
+var ErrNotFound = errors.New("未找到连接状态文件（当前未连接）")
+
+// ConnState 是落盘的连接状态。
+type ConnState struct {
+	PID       int       `json:"pid"`
+	Server    string    `json:"server"`
+	LocalIP   string    `json:"local_ip"`
+	Tunnel    string    `json:"tunnel"` // "cstp" | "dtls"
+	StartedAt time.Time `json:"started_at"`
+	MTU       int       `json:"mtu"`
+}
+
+// Path 返回状态文件路径。可用 GOVPN_STATE_PATH 覆盖以便测试/非标准环境。
+func Path() string {
+	if p := os.Getenv("GOVPN_STATE_PATH"); p != "" {
+		return p
+	}
+	return defaultStatePath
+}
+
+// lockPath 返回配套锁文件路径。
+func lockPath() string { return Path() + ".lock" }
+
+// acquireLock 以 O_CREATE|O_EXCL 创建锁文件，纯标准库且跨平台；带短轮询与超时。
+func acquireLock(timeout time.Duration) (*os.File, error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		f, err := os.OpenFile(lockPath(), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			return f, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("state: 获取锁文件超时: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// releaseLock 删除锁文件并关闭句柄。
+func releaseLock(f *os.File) {
+	if f == nil {
+		return
+	}
+	_ = f.Close()
+	_ = os.Remove(lockPath())
+}
+
+// Save 原子保存连接状态：先写临时文件再 rename，避免多实例/中途崩溃产生的半截文件。
+func Save(s *ConnState) error {
+	if s == nil {
+		return fmt.Errorf("state: 状态为空")
+	}
+	// 锁文件与状态文件同目录，必须先建父目录再获取锁，否则全新环境下
+	// acquireLock 的 OpenFile 会因目录不存在而重试至超时（架构 R8 首次连接场景）。
+	if err := os.MkdirAll(filepath.Dir(Path()), 0o755); err != nil {
+		return fmt.Errorf("state: 创建状态目录失败: %w", err)
+	}
+	lock, err := acquireLock(2 * time.Second)
+	if err != nil {
+		return err
+	}
+	defer releaseLock(lock)
+
+	data, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return fmt.Errorf("state: 序列化失败: %w", err)
+	}
+	path := Path()
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return fmt.Errorf("state: 写临时文件失败: %w", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("state: 提交状态文件失败: %w", err)
+	}
+	logger.WithStage(logger.StageState).Debugf("状态已保存 pid=%d server=%s tunnel=%s", s.PID, s.Server, s.Tunnel)
+	return nil
+}
+
+// Load 读取连接状态。
+func Load() (*ConnState, error) {
+	data, err := os.ReadFile(Path())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("state: 读取状态文件失败: %w", err)
+	}
+	var s ConnState
+	if err := json.Unmarshal(data, &s); err != nil {
+		return nil, fmt.Errorf("state: 解析状态文件失败: %w", err)
+	}
+	return &s, nil
+}
+
+// Clear 删除状态文件（不存在时视为成功）。
+func Clear() error {
+	err := os.Remove(Path())
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("state: 清除状态文件失败: %w", err)
+	}
+	logger.WithStage(logger.StageState).Debugf("状态文件已清除")
+	return nil
+}
+
+// Exists 判断状态文件是否存在。
+func Exists() bool {
+	_, err := os.Stat(Path())
+	return err == nil
+}

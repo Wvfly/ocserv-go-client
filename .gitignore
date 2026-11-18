@@ -1,0 +1,24 @@
+# ===== 编译产物（不提交）=====
+# Go 可执行文件与交叉编译产物
+*.exe
+govpn
+govpn-linux-*
+govpn-darwin-*
+govpn-windows-*
+*.test
+
+# 打包产物
+dist/
+*.zip
+
+# 第三方二进制（从官网下载，不入库）
+wintun.dll
+
+# 临时构建/测试缓存目录
+tmp/
+
+# ===== 系统/编辑器文件 =====
+.DS_Store
+Thumbs.db
+*.swp
+*~

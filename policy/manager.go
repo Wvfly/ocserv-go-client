@@ -24,8 +24,12 @@ type ConfigSnapshot struct {
 	PhysIP       net.IP        // 物理网卡源 IP
 	PhysGW       net.IP        // 原物理默认网关
 	ServerRoutes []model.Route // 服务端下发路由（基础内容）
-	TunnelName   string        // TUN 设备名
-	RouteMode    RouteMode     // 初始策略模式
+	// TunnelAll 表示服务端未下发 split-include（全局路由语义）。
+	// 此时客户端应自造 0.0.0.0/0 作为 global 策略基础规则，
+	// 供页面规则表展示并表达“服务端要求默认路由走隧道”。
+	TunnelAll  bool
+	TunnelName string    // TUN 设备名
+	RouteMode  RouteMode // 初始策略模式
 }
 
 // PolicyView 是策略当前视图（GetPolicy/Current 的返回值），深拷贝后交给调用方。
@@ -51,6 +55,43 @@ type PolicyManager struct {
 	lastPlan      *platform.RoutePlan
 }
 
+// tunnelAllDefaultCIDR 是 tunnelall 语义下由客户端构造的默认路由。
+// 服务端未下发任何 split-include 时，按协议默认路由应指向隧道（见 cstp.TunnelConfig.TunnelAll）。
+const tunnelAllDefaultCIDR = "0.0.0.0/0"
+
+// addTunnelAllServerRule 在 tunnelall 语义下把默认路由作为“服务端基础规则”加入规则集，
+// 让页面“路由规则”表显示 0.0.0.0/0 一条，且 global 策略有基础规则可供用户查看/删除。
+//
+// 关键安全说明：这条规则只用于展示与策略骨架。BuildPlan 的 mergeRoutes 会因 H1 红线
+// 过滤掉具体网段集合中的 0.0.0.0/0；真正的默认路由仍只由 global 分支的
+// DefaultRoute（Windows 降级）或 PolicyTableRoutes（Linux 策略路由）生成。
+func addTunnelAllServerRule(rules []RouteRule) []RouteRule {
+	for i := range rules {
+		if rules[i].CIDR == tunnelAllDefaultCIDR {
+			return rules
+		}
+	}
+	out := make([]RouteRule, 0, len(rules)+1)
+	out = append(out, RouteRule{CIDR: tunnelAllDefaultCIDR, Via: ViaTunnel, Origin: OriginServer})
+	out = append(out, rules...)
+	return out
+}
+
+// stripTunnelAllDefaultRule 在非 global 策略下剔除 tunnelall 带来的服务端默认路由展示规则，
+// 避免 ValidatePolicy 以“非 global 禁止 0.0.0.0/0”为由拒绝整个策略切换。
+// 只剔除 Origin==OriginServer 的默认路由；其它来源（如用户手工）仍由 ValidatePolicy 拒绝，
+// 不削弱 H1 红线。
+func stripTunnelAllDefaultRule(rules []RouteRule) []RouteRule {
+	out := make([]RouteRule, 0, len(rules))
+	for _, r := range rules {
+		if r.CIDR == tunnelAllDefaultCIDR && r.Origin == OriginServer {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
 // NewManager 创建策略管理器。pf 未实现 PlatformExecutor 时通过类型断言安全降级。
 func NewManager(pf any, base ConfigSnapshot) *PolicyManager {
 	exec, _ := platform.AsExecutor(pf)
@@ -67,6 +108,11 @@ func NewManager(pf any, base ConfigSnapshot) *PolicyManager {
 			Via:    ViaTunnel,
 			Origin: OriginServer,
 		})
+	}
+	// tunnelall：服务端故意没下发 split 路由，按协议客户端自造默认路由作为基础规则，
+	// 页面“路由规则”表因此不再空白；非 global 策略会在 applyLocked 中剔除它。
+	if base.TunnelAll {
+		serverRules = addTunnelAllServerRule(serverRules)
 	}
 	return &PolicyManager{
 		exec:    exec,
@@ -90,6 +136,16 @@ func (m *PolicyManager) applyLocked(ctx context.Context, p Policy) ApplyResult {
 	}
 
 	next := p
+	// tunnelall 语义：global 类保留 0.0.0.0/0 作为基础规则（供展示与骨架），
+	// 非 global 策略剔除它，避免 ValidatePolicy 因“非 global 禁止默认路由”拒绝切换。
+	// 无论哪种，BuildPlan 都会过滤具体网段集合里的默认路由，H1 红线不被突破。
+	if m.base.TunnelAll {
+		if IsGlobalMode(next.Mode) {
+			next.Rules = addTunnelAllServerRule(next.Rules)
+		} else {
+			next.Rules = stripTunnelAllDefaultRule(next.Rules)
+		}
+	}
 	if err := ValidatePolicy(&next); err != nil {
 		return m.failLocked(err.Error())
 	}

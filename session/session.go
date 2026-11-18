@@ -224,7 +224,7 @@ func injectRouteContext(pf platform.Platform, tunIP, serverIP net.IP) {
 
 // attachPolicyAndWeb 在网络配置完成（第 6 步之后）追加：上下文注入 → 策略管理器 → 内置 Web。
 // 该函数只在 Connect 中被追加调用，既有 1–8 步顺序与全部 mock 注入点保持不变。
-func (s *Session) attachPolicyAndWeb(ctx context.Context, tunIP net.IP, serverRoutes []model.Route, tunnelName string) error {
+func (s *Session) attachPolicyAndWeb(ctx context.Context, tunIP net.IP, serverRoutes []model.Route, tunnelName string, tunnelAll bool) error {
 	mode, err := policy.ParseMode(s.cfg.RouteMode)
 	if err != nil {
 		mode = policy.ModeTunnelOnly
@@ -248,10 +248,19 @@ func (s *Session) attachPolicyAndWeb(ctx context.Context, tunIP net.IP, serverRo
 		ServerRoutes: serverRoutes,
 		TunnelName:   tunnelName,
 		RouteMode:    mode,
+		TunnelAll:    tunnelAll,
 	})
 	s.policyMgr = mgr
 	// 用户已通过 --route-mode 显式选择，global 类视为已确认（页面切换仍需二次确认）。
-	if res := mgr.Apply(ctx, policy.Policy{Mode: mode, SSHConfirmed: true, LANExcludes: policy.DefaultLANExcludes()}); res.Status == policy.StatusFailed {
+	// 传入 NewManager 构造的当前规则集（含服务端下发路由，以及 tunnelall 下自造的
+	// 0.0.0.0/0 基础规则），避免初始 Apply 用空 Rules 覆盖 current.Rules 导致页面路由表空白。
+	initial := policy.Policy{
+		Mode:         mode,
+		Rules:        mgr.Current().Rules,
+		SSHConfirmed: true,
+		LANExcludes:  policy.DefaultLANExcludes(),
+	}
+	if res := mgr.Apply(ctx, initial); res.Status == policy.StatusFailed {
 		logger.WithStage(logger.StageSession).Warnf("初始路由策略 %s 应用失败: %s", mode, res.Message)
 	}
 
@@ -424,7 +433,7 @@ func (s *Session) Connect(ctx context.Context) error {
 	s.connTunnel = s.data.Kind()
 	s.connMTU = mtu
 	s.connStart = time.Now()
-	if err := s.attachPolicyAndWeb(runCtx, tc.Info.Address, tc.Routes, s.tun.Name()); err != nil {
+	if err := s.attachPolicyAndWeb(runCtx, tc.Info.Address, tc.Routes, s.tun.Name(), tc.TunnelAll); err != nil {
 		return err
 	}
 

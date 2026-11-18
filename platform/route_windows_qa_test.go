@@ -135,6 +135,154 @@ func TestApplyPlanRejectsDefaultInTunnelRoutes(t *testing.T) {
 	}
 }
 
+// TestApplyPlanDefaultRouteAlreadyExistsIdempotent 现场回归：中文 Windows 下
+// netsh add route 0.0.0.0/0 报 GBK“对象已存在。”时，必须幂等成功——
+// 不回滚、不置 failed，页面 apply_status 才不会是 failed 且规则表不为空。
+func TestApplyPlanDefaultRouteAlreadyExistsIdempotent(t *testing.T) {
+	p := &windowsPlatform{
+		devName:       "govpn0",
+		excludedGW:    net.ParseIP("10.88.36.1").To4(),
+		excludedIface: "6",
+	}
+	gbkErr, encErr := simplifiedchinese.GBK.NewEncoder().Bytes([]byte("对象已存在。"))
+	if encErr != nil {
+		t.Fatalf("构造 GBK 错误输出失败: %v", encErr)
+	}
+	var calls []string
+	p.runner = func(args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		calls = append(calls, joined)
+		if strings.Contains(joined, "add route 0.0.0.0/0") {
+			return gbkErr, errors.New("exit status 1")
+		}
+		return nil, nil
+	}
+	p.cmdRunner = func(name string, args ...string) ([]byte, error) { return nil, nil }
+
+	def := net.IPNet{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)}
+	plan := &RoutePlan{RequestedMode: ModeGlobalExcludeLAN, DefaultRoute: &model.Route{Dest: def}}
+	if err := p.ApplyPlan(plan); err != nil {
+		t.Fatalf("“对象已存在”应幂等成功，ApplyPlan 不应失败: %v", err)
+	}
+	// 幂等命中不得回滚：否则会把已存在的默认路由删掉，全局代理又失效。
+	for _, c := range calls {
+		if strings.Contains(c, "delete route") {
+			t.Fatalf("幂等成功不得回滚, calls=%v", calls)
+		}
+	}
+	// 登记到 planRoutes 供 ClearPlan 断开时统一清理。
+	foundDefault := false
+	for _, rs := range p.planRoutes() {
+		if rs.Dest.String() == "0.0.0.0/0" && rs.OnInterface == "govpn0" {
+			foundDefault = true
+		}
+	}
+	if !foundDefault {
+		t.Fatalf("已存在的默认路由应登记供清理, planRoutes=%v", p.planRoutes())
+	}
+	// 幂等命中是正常状态，不应产生 partial 降级警告。
+	if got := p.ApplyWarnings(); len(got) != 0 {
+		t.Fatalf("幂等成功不应产生降级警告, 实际 %v", got)
+	}
+}
+
+// TestApplyPlanDefaultRouteAlreadyExistsEnglish 英文系统 “The object already exists.”
+// 同样按幂等成功处理（跨区域版本兼容）。
+func TestApplyPlanDefaultRouteAlreadyExistsEnglish(t *testing.T) {
+	p := &windowsPlatform{devName: "govpn0"}
+	var calls []string
+	p.runner = func(args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		calls = append(calls, joined)
+		if strings.Contains(joined, "add route 0.0.0.0/0") {
+			return []byte("The object already exists.\r\n"), errors.New("exit status 1")
+		}
+		return nil, nil
+	}
+	p.cmdRunner = func(name string, args ...string) ([]byte, error) { return nil, nil }
+
+	def := net.IPNet{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)}
+	plan := &RoutePlan{RequestedMode: ModeGlobal, DefaultRoute: &model.Route{Dest: def}}
+	if err := p.ApplyPlan(plan); err != nil {
+		t.Fatalf("英文“already exists”应幂等成功: %v", err)
+	}
+	for _, c := range calls {
+		if strings.Contains(c, "delete route") {
+			t.Fatalf("幂等成功不得回滚, calls=%v", calls)
+		}
+	}
+}
+
+// TestApplyPlanIdempotentKeepsSSHRedLine 幂等容错不得放松 H1：
+// TunnelRoutes 中混入的默认路由即使 netsh 会报“已存在”，也不能进入主表。
+func TestApplyPlanIdempotentKeepsSSHRedLine(t *testing.T) {
+	p := &windowsPlatform{
+		devName:       "govpn0",
+		excludedGW:    net.ParseIP("10.88.36.1").To4(),
+		excludedIface: "6",
+	}
+	gbkErr, _ := simplifiedchinese.GBK.NewEncoder().Bytes([]byte("对象已存在。"))
+	var calls []string
+	p.runner = func(args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		calls = append(calls, joined)
+		if strings.Contains(joined, "add route 0.0.0.0/0") {
+			return gbkErr, errors.New("exit status 1")
+		}
+		return nil, nil
+	}
+	p.cmdRunner = func(name string, args ...string) ([]byte, error) { return nil, nil }
+
+	def := net.IPNet{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)}
+	lan := net.IPNet{IP: net.ParseIP("10.10.0.0").To4(), Mask: net.CIDRMask(16, 32)}
+	plan := &RoutePlan{
+		RequestedMode: ModeGlobalExcludeLAN,
+		DefaultRoute:  &model.Route{Dest: def},
+		TunnelRoutes:  []model.Route{{Dest: def}, {Dest: lan}}, // H1 必须拦截第一条默认路由
+	}
+	if err := p.ApplyPlan(plan); err != nil {
+		t.Fatalf("ApplyPlan 不应失败: %v", err)
+	}
+	defaultAdds := 0
+	for _, c := range calls {
+		if !strings.Contains(c, "add route 0.0.0.0/0") {
+			continue
+		}
+		defaultAdds++
+		if !strings.Contains(c, `"govpn0"`) {
+			t.Fatalf("默认路由只能来自 DefaultRoute 走 TUN，不得来自 TunnelRoutes: %s", c)
+		}
+	}
+	if defaultAdds != 1 {
+		t.Fatalf("默认路由只能添加 1 次, 实际 %d: %v", defaultAdds, calls)
+	}
+}
+
+// TestIsAlreadyExistsText 纯函数判定：中文/英文命中，其它 netsh 失败不得误判为幂等。
+func TestIsAlreadyExistsText(t *testing.T) {
+	yes := []string{
+		"对象已存在。",
+		"The object already exists.\r\n",
+		"ROUTE ALREADY EXISTS",
+	}
+	no := []string{
+		"",
+		"找不到网络路径",
+		"Access is denied.",
+		"The parameter is incorrect.",
+	}
+	for _, s := range yes {
+		if !isAlreadyExistsText(s) {
+			t.Errorf("isAlreadyExistsText(%q) = false, 期望 true", s)
+		}
+	}
+	for _, s := range no {
+		if isAlreadyExistsText(s) {
+			t.Errorf("isAlreadyExistsText(%q) = true, 期望 false（不得误判真失败）", s)
+		}
+	}
+}
+
 func TestApplyPlanNoWarningOnSuccess(t *testing.T) {
 	p := &windowsPlatform{devName: "govpn0", excludedGW: net.ParseIP("10.88.36.1").To4(), excludedIface: "6"}
 	p.runner = func(args ...string) ([]byte, error) { return nil, nil }

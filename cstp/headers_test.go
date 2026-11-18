@@ -388,6 +388,80 @@ func TestDecodeID(t *testing.T) {
 	}
 }
 
+// TestParseConnectResponseTunnelAll 验证协议核心语义：服务端没下发 split-include
+// （即有效 split 网段为空）时必须标记 TunnelAll=true，交由上层自造默认路由。
+// split-include/route 任一存在则为 split tunnel；split-exclude 单独存在仍是 tunnelall。
+func TestParseConnectResponseTunnelAll(t *testing.T) {
+	tests := []struct {
+		name       string
+		lines      []string
+		wantAll    bool
+		wantRoutes int
+	}{
+		{
+			name:    "无任何路由头=tunnelall",
+			lines:   []string{"X-CSTP-Address: 10.0.0.7"},
+			wantAll: true,
+		},
+		{
+			name: "仅Split-Exclude=tunnelall（全局路由的例外）",
+			lines: []string{
+				"X-CSTP-Address: 10.0.0.7",
+				"X-CSTP-Split-Exclude: 192.168.5.0/24",
+			},
+			wantAll: true,
+		},
+		{
+			name: "有Split-Include=split tunnel",
+			lines: []string{
+				"X-CSTP-Address: 10.0.0.7",
+				"X-CSTP-Split-Include: 10.20.0.0/16",
+			},
+			wantRoutes: 1,
+		},
+		{
+			name: "有X-CSTP-Route=split tunnel",
+			lines: []string{
+				"X-CSTP-Address: 10.0.0.7",
+				"X-CSTP-Route: 10.30.0.0/16",
+			},
+			wantRoutes: 1,
+		},
+		{
+			name: "Include与Exclude共存=split tunnel",
+			lines: []string{
+				"X-CSTP-Address: 10.0.0.7",
+				"X-CSTP-Split-Include: 10.20.0.0/16",
+				"X-CSTP-Split-Exclude: 192.168.5.0/24",
+			},
+			wantRoutes: 1,
+		},
+		{
+			name: "路由头存在但全非法=tunnelall（宁可多走隧道）",
+			lines: []string{
+				"X-CSTP-Address: 10.0.0.7",
+				"X-CSTP-Split-Include: not-a-route",
+			},
+			wantAll: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tc, err := ParseConnectResponse(headerFromResponse(t, tt.lines...))
+			if err != nil {
+				t.Fatalf("ParseConnectResponse() 错误: %v", err)
+			}
+			if tc.TunnelAll != tt.wantAll {
+				t.Errorf("TunnelAll = %t, 期望 %t（Routes=%v Excluded=%v）",
+					tc.TunnelAll, tt.wantAll, tc.Routes, tc.Excluded)
+			}
+			if len(tc.Routes) != tt.wantRoutes {
+				t.Errorf("Routes 数量 = %d, 期望 %d, 实际 %v", len(tc.Routes), tt.wantRoutes, tc.Routes)
+			}
+		})
+	}
+}
+
 func TestBuildConnectRequestUserAgentFallback(t *testing.T) {
 	// 零值 Config（未走 Default()）仍应发出默认 UA。
 	zero := BuildConnectRequest("https://vpn.example.com", &config.Config{}, nil)

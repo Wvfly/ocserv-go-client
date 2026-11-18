@@ -71,6 +71,38 @@ func (p *windowsPlatform) addPlanRoute(dest net.IPNet, iface, via string,
 	return nil
 }
 
+// addPlanRouteIdempotent 添加一条路由；当 netsh 报告“对象已存在”时视为幂等成功。
+//
+// 与 addPlanRoute 的区别：
+//   - 直接调用注入的 netshRunner 以拿到原始输出字节，用 isAlreadyExistsNetshOutput
+//     判定（比只依赖已格式化的 error 文本更可靠，且复用 decodeConsoleOutput 解码 GBK）；
+//   - 幂等命中时把路由登记到 added 供 ClearPlan 在断开时统一清理，但不压入 undo：
+//     它不是本次新建的路由，回滚不应删除它（可能是建连 AddRoutes 或上次策略残留）。
+//
+// 其余语义（参数校验、错误包裹、成功登记）与 addPlanRoute 一致。
+func (p *windowsPlatform) addPlanRouteIdempotent(dest net.IPNet, iface, via string,
+	added *[]routeSpec, undo *[]func() error) error {
+	args := buildRouteArgs("add", dest.String(), iface, via)
+	if args == nil {
+		return fmt.Errorf("%w: 构造策略路由命令失败（dest=%s iface=%q）", ErrTunnelSetup, dest.String(), iface)
+	}
+	out, err := p.netshRunnerOrDefault()(args...)
+	rs := routeSpec{Dest: dest, Via: net.ParseIP(via), OnInterface: iface}
+	if err != nil {
+		if !isAlreadyExistsNetshOutput(out) {
+			return fmt.Errorf("%w: netsh %s 失败: %v, output=%s", ErrTunnelSetup,
+				strings.Join(args, " "), err, decodeConsoleOutput(out))
+		}
+		// 路由本就在，正是全局路由期望状态：视为成功，不回滚、不告警。
+		logger.WithStage(logger.StageTUN).Infof("路由 %s 已存在，视为幂等成功", dest.String())
+		*added = append(*added, rs)
+		return nil
+	}
+	*added = append(*added, rs)
+	*undo = append(*undo, func() error { return p.deleteRouteSpec(rs) })
+	return nil
+}
+
 // rollbackPlanRoutes 逆序撤销新计划，单项失败仅告警并继续。
 func (p *windowsPlatform) rollbackPlanRoutes(undo []func() error) {
 	for i := len(undo) - 1; i >= 0; i-- {
@@ -168,7 +200,11 @@ func (p *windowsPlatform) ApplyPlan(plan *RoutePlan) error {
 				logger.WithStage(logger.StageTUN).Warnf("%s", msg)
 			}
 		}
-		if err := p.addPlanRoute(plan.DefaultRoute.Dest, p.devName, "", &added, &undo); err != nil {
+		// 默认路由幂等容错：netsh 报“对象已存在”说明路由本就在（建连 AddRoutes
+		// 或上次策略残留），正是全局路由期望状态，不能当作致命失败全量回滚并置 failed。
+		// SSH 红线不变：0.0.0.0/0 仍只由 DefaultRoute 承载，下方 TunnelRoutes 的
+		// H1 二次拦截照旧拒绝任何混入的默认路由。
+		if err := p.addPlanRouteIdempotent(plan.DefaultRoute.Dest, p.devName, "", &added, &undo); err != nil {
 			return fail(fmt.Errorf("添加默认路由失败: %w", err))
 		}
 

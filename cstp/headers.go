@@ -48,6 +48,12 @@ type TunnelConfig struct {
 	DPDInterval time.Duration
 	Lease       time.Duration
 	DTLS        *DTLSParams // nil 表示服务端未提供
+	// TunnelAll 表示服务端要求全局路由（默认路由指向隧道）。
+	// 协议依据（OpenConnect 协议规范 1.2）：若响应中没有任何 X-CSTP-Split-Include /
+	// X-CSTP-Route（split 网段为空），客户端应把默认路由通过 VPN 下发；
+	// 仅有 X-CSTP-Split-Exclude 时同样是 tunnelall 语义（排除网段是全局路由的例外）。
+	// 交由 session/policy 层据此构造 0.0.0.0/0 基础规则，页面规则表不再空白。
+	TunnelAll bool
 }
 
 // buildConnectRequest 构造 CONNECT 请求的公共部分（请求行路径与所有协议头）。
@@ -175,6 +181,13 @@ func ParseConnectResponse(h http.Header) (*TunnelConfig, error) {
 			tc.Excluded = append(tc.Excluded, r)
 		}
 	}
+	// TunnelAll 判定：没有任何可用的 split-include 路由即为全局路由语义。
+	// 依据 OpenConnect 协议规范 1.2：“If no X-CSTP-Split-Include headers are present,
+	// the client is expected to assign its default route through the VPN.”
+	// 注意只统计解析成功的有效路由：头存在但内容全非法的异常响应也降级为 tunnelall，
+	// 宁可多走隧道也不漏掉本应全局代理的流量。Split-Exclude 单独存在或共存均不改变判定，
+	// 它只是全局路由的例外网段（openconnect cstp.c 的处理逻辑同理）。
+	tc.TunnelAll = len(tc.Routes) == 0
 
 	// DTLS 参数：仅在提供了端口时视为可用。
 	if v := firstValue(h, "X-DTLS-Port"); v != "" {

@@ -243,6 +243,105 @@ func TestManagerClearIdempotent(t *testing.T) {
 	}
 }
 
+// TestManagerTunnelAllRulesAreExposed 端到端验证 tunnelall 语义落地：
+// 服务端没下发 split-include 时，PolicyManager 的 serverRules 含 0.0.0.0/0
+// （/api/routes 的 rules 数据源不再为空），global 策略能正确构造默认路由 + LAN 例外。
+func TestManagerTunnelAllRulesAreExposed(t *testing.T) {
+	base := managerSnapshot()
+	base.TunnelAll = true
+	base.ServerRoutes = nil // 模拟服务端配置全局路由：完全没下发 split 路由
+
+	exec := &fakeExecutor{cap: windowsFakeCap()}
+	mgr := NewManager(exec, base)
+
+	// 初始视图：tunnelall 默认路由作为 server 规则展示，页面表非空。
+	view := mgr.Current()
+	if len(view.Rules) != 1 || view.Rules[0].CIDR != "0.0.0.0/0" || view.Rules[0].Origin != OriginServer {
+		t.Fatalf("tunnelall 初始规则应含 0.0.0.0/0(server), 实际 %+v", view.Rules)
+	}
+
+	// global_exclude_lan 应用保留基础默认路由规则，且执行计划含默认路由 + LAN 例外。
+	res := mgr.Apply(context.Background(), Policy{
+		Mode:         ModeGlobalExcludeLAN,
+		Rules:        mgr.Current().Rules,
+		SSHConfirmed: true,
+	})
+	if res.Status != StatusPartial {
+		t.Fatalf("Windows global 降级应 partial, 实际 %+v", res)
+	}
+	plan := exec.plans[len(exec.plans)-1]
+	if plan.DefaultRoute == nil || !platform.PlanHasDefaultV4(plan) {
+		t.Fatalf("global 计划必须含默认路由: %+v", plan)
+	}
+	if len(plan.ExcludeRoutes) == 0 {
+		t.Fatalf("global_exclude_lan 必须含 LAN 例外: %+v", plan)
+	}
+	for _, r := range mgr.Current().Rules {
+		if r.CIDR == "0.0.0.0/0" {
+			return
+		}
+	}
+	t.Fatalf("global 应用后页面规则应仍含 0.0.0.0/0: %+v", mgr.Current().Rules)
+}
+
+// TestManagerTunnelAllSwitchToTunnelOnly 验证 tunnelall 基础规则不影响非 global 策略：
+// 从 global 切到 tunnel_only 不应被“非 global 禁止 0.0.0.0/0”校验拒绝，
+// 且计划中绝不出现默认路由（H1 红线）。
+func TestManagerTunnelAllSwitchToTunnelOnly(t *testing.T) {
+	base := managerSnapshot()
+	base.TunnelAll = true
+	base.ServerRoutes = nil
+	exec := &fakeExecutor{cap: linuxFakeCap()}
+	mgr := NewManager(exec, base)
+
+	if res := mgr.Apply(context.Background(), Policy{
+		Mode:         ModeGlobal,
+		Rules:        mgr.Current().Rules,
+		SSHConfirmed: true,
+	}); res.Status != StatusApplied {
+		t.Fatalf("global 应用失败: %+v", res)
+	}
+	res := mgr.Apply(context.Background(), Policy{Mode: ModeTunnelOnly, Rules: mgr.Current().Rules})
+	if res.Status != StatusApplied {
+		t.Fatalf("tunnel_only 切换不应被 0.0.0.0/0 校验拒绝: %+v", res)
+	}
+	if plan := exec.plans[len(exec.plans)-1]; platform.PlanHasDefaultV4(plan) {
+		t.Fatalf("非 global 计划不得含默认路由（H1）: %+v", plan)
+	}
+	for _, r := range mgr.Current().Rules {
+		if r.CIDR == "0.0.0.0/0" {
+			t.Fatalf("tunnel_only 页面规则不应再含 0.0.0.0/0: %+v", mgr.Current().Rules)
+		}
+	}
+}
+
+// TestManagerTunnelAllNonGlobalRejectsUserDefaultRule 守护 SSH 红线：
+// stripTunnelAllDefaultRule 只剔除 OriginServer 的默认路由，用户手工塞入的
+// 0.0.0.0/0（模拟直接 POST /api/policy 携带 rules）在非 global 下仍必须被
+// ValidatePolicy 拒绝且不得下发执行器。tunnelall 容错不得成为绕过红线的口子。
+func TestManagerTunnelAllNonGlobalRejectsUserDefaultRule(t *testing.T) {
+	base := managerSnapshot()
+	base.TunnelAll = true
+	base.ServerRoutes = nil
+	exec := &fakeExecutor{cap: linuxFakeCap()}
+	mgr := NewManager(exec, base)
+
+	userRules := append([]RouteRule(nil), mgr.Current().Rules...)
+	userRules = append(userRules, RouteRule{
+		CIDR: "0.0.0.0/0", Via: ViaTunnel, Origin: OriginUser,
+	})
+	res := mgr.Apply(context.Background(), Policy{Mode: ModeTunnelOnly, Rules: userRules})
+	if res.Status != StatusFailed {
+		t.Fatalf("非 global 策略含用户默认路由必须被拒绝, 实际 %+v", res)
+	}
+	if !strings.Contains(res.Message, "默认路由") {
+		t.Fatalf("拒绝原因应命中默认路由红线, 实际 %q", res.Message)
+	}
+	if len(exec.plans) != 0 {
+		t.Fatalf("被拒绝的策略不得下发执行器, plans=%d", len(exec.plans))
+	}
+}
+
 func TestManagerCancelledContext(t *testing.T) {
 	exec := &fakeExecutor{cap: linuxFakeCap()}
 	mgr := NewManager(exec, managerSnapshot())

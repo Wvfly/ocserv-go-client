@@ -113,6 +113,36 @@ func isASCII(s string) bool {
 	return true
 }
 
+// isAlreadyExistsNetshOutput 判断 netsh 的原始输出（可能是 GBK 字节）是否表示
+// “路由对象已存在”。netsh add route 遇到目标路由已在路由表中时会报此错并返回
+// exit 1；此时该路由已处于我们期望的状态，应视为幂等成功而非致命失败。
+//
+// 覆盖两种协议/本地化形态：
+//   - 简体中文 ACP(CP936)："对象已存在。"（由 decodeConsoleOutput 解码为 UTF-8）；
+//   - 英文系统："The object already exists." / "already exists"。
+//
+// 判定基于本地化文本而非 exit code：netsh 的退出码恒为 1，无法区分“已存在”
+// 与“真失败”，只有输出文本带语义。误判方向是保守的——只有明确出现“已存在”
+// 字样才幂等，其余一律按真失败处理。
+func isAlreadyExistsNetshOutput(out []byte) bool {
+	return isAlreadyExistsText(decodeConsoleOutput(out))
+}
+
+// isAlreadyExistsText 对可读文本做“已存在”判定，大小写与首尾空白不敏感。
+// 同时兼容 error.Error() 已嵌入解码后 output 的调用场景（runNetsh 的错误文本）。
+func isAlreadyExistsText(text string) bool {
+	t := strings.ToLower(strings.TrimSpace(text))
+	if t == "" {
+		return false
+	}
+	// 中文（GBK 已由 decodeConsoleOutput 解码为 UTF-8）。
+	if strings.Contains(t, "对象已存在") || strings.Contains(t, "已存在") {
+		return true
+	}
+	// 英文。
+	return strings.Contains(t, "already exists")
+}
+
 // maskString 把 net.IPMask 规范成点分十进制掩码（4 字节掩码可正确转成 255.255.255.0）。
 func maskString(mask net.IPMask) string {
 	if v4 := net.IP(mask).To4(); v4 != nil {

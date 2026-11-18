@@ -263,10 +263,22 @@ func (p *windowsPlatform) ApplyPlan(plan *RoutePlan) error {
 		}
 	}
 
-	// 4) 先加后删：新计划已生效，再删除旧计划；清理失败保留旧项供 ClearPlan 重试。
+	// 4) 先加后删：新计划已生效，再删除旧计划中“新计划不再需要”的差集路由；
+	//    清理失败保留旧项供 ClearPlan 重试。
+	//    回归修复：add 改为幂等后，重复应用同一计划时 old 与 added 是同一批路由
+	//    （“对象已存在”命中也会登记到 added），若无差别删除 old 会误删新计划
+	//    仍在使用的全部路由，导致 route print 看不到任何路由。这里只删差集：
+	//    old 中凡是 added 已包含的三元组一律跳过，不删。
 	old := p.planRoutes()
-	p.setPlanRoutes(append(old, added...))
+	// 合并去重：避免同一条路由登记两份（副本会让 removeRouteSpec 连带删除）。
+	// 先显式复制 old，防止 append 复用其底层数组造成别名污染。
+	merged := append(append([]routeSpec(nil), old...), added...)
+	p.setPlanRoutes(dedupRouteSpecs(merged))
 	for _, rs := range old {
+		// 差集保护：本次 added 仍在使用的路由绝不删除。
+		if containsRouteSpec(added, rs) {
+			continue
+		}
 		if err := p.deleteRouteSpec(rs); err != nil {
 			logger.WithStage(logger.StageTUN).Warnf("旧策略路由清理失败，保留并存待下次清理: %v", err)
 		} else {
@@ -277,11 +289,40 @@ func (p *windowsPlatform) ApplyPlan(plan *RoutePlan) error {
 	return nil
 }
 
+// sameRouteSpec 判断两条路由是否为同一条 netsh 路由（Dest + OnInterface + Via 三元组）。
+// Via 用 net.IP.Equal 比较，兼容 4/16 字节表示差异；Dest 用规范化 CIDR 字符串比较。
+func sameRouteSpec(a, b routeSpec) bool {
+	return a.Dest.String() == b.Dest.String() &&
+		a.OnInterface == b.OnInterface &&
+		a.Via.Equal(b.Via)
+}
+
+// containsRouteSpec 判断 routes 中是否已含与 target 相同的路由（三元组匹配）。
+func containsRouteSpec(routes []routeSpec, target routeSpec) bool {
+	for _, rs := range routes {
+		if sameRouteSpec(rs, target) {
+			return true
+		}
+	}
+	return false
+}
+
+// dedupRouteSpecs 按三元组去重，保留首次出现的顺序。
+func dedupRouteSpecs(routes []routeSpec) []routeSpec {
+	out := make([]routeSpec, 0, len(routes))
+	for _, rs := range routes {
+		if !containsRouteSpec(out, rs) {
+			out = append(out, rs)
+		}
+	}
+	return out
+}
+
 // removeRouteSpec 按 Dest+Iface+Via 移除一条记录，避免误删同目标的其它路由。
 func removeRouteSpec(routes []routeSpec, target routeSpec) []routeSpec {
 	out := make([]routeSpec, 0, len(routes))
 	for _, rs := range routes {
-		if rs.Dest.String() == target.Dest.String() && rs.OnInterface == target.OnInterface && rs.Via.Equal(target.Via) {
+		if sameRouteSpec(rs, target) {
 			continue
 		}
 		out = append(out, rs)

@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -214,6 +215,123 @@ func TestAcquireInstanceLockSingleInstance(t *testing.T) {
 		t.Fatalf("释放后应可再次获取锁: %v", err)
 	}
 	unlock2()
+}
+
+// withSpawnInjection 临时替换 Spawn 依赖的两个可注入变量，返回后由 t.Cleanup 自动还原。
+// exeFn 模拟 os.Executable，cmdFn 模拟 exec.Command 并捕获真正交给 exec 的路径/参数。
+func withSpawnInjection(t *testing.T, exeFn func() (string, error), cmdFn func(string, ...string) *exec.Cmd) {
+	t.Helper()
+	oldExe, oldCmd := selfExecutable, newExecCommand
+	t.Cleanup(func() {
+		selfExecutable, newExecCommand = oldExe, oldCmd
+	})
+	selfExecutable, newExecCommand = exeFn, cmdFn
+}
+
+// failingCommand 返回一个“路径不存在、Start 必定失败”的 *exec.Cmd：
+// 既能让 Spawn 提前退出不真正拉起 daemon，又不影响对“交给 exec 的路径”的断言。
+func failingCommand(t *testing.T) *exec.Cmd {
+	t.Helper()
+	return exec.Command(filepath.Join(t.TempDir(), "govpn-spawn-probe-does-not-exist.exe"))
+}
+
+// TestSpawnUsesAbsoluteExecutablePath 是 ErrDot 修复的核心回归测试：
+// 注入 selfExecutable 返回绝对路径，断言 Spawn 把它（而非 os.Args[0]）交给 exec.Command。
+// 若代码回退到 exec.Command(os.Args[0])，捕获值会变成测试二进制路径，此测试必然失败。
+func TestSpawnUsesAbsoluteExecutablePath(t *testing.T) {
+	t.Setenv("GOVPN_STATE_PATH", filepath.Join(t.TempDir(), "state.json"))
+
+	absExe := filepath.Join(t.TempDir(), "govpn.exe")
+	var capturedPath string
+	var capturedArgs []string
+
+	withSpawnInjection(t,
+		func() (string, error) { return absExe, nil },
+		func(name string, arg ...string) *exec.Cmd {
+			capturedPath = name
+			capturedArgs = append([]string(nil), arg...)
+			return failingCommand(t)
+		})
+
+	// failingCommand 会让 Start 失败，Spawn 返回错误属预期；本测试只关心交给 exec 的路径。
+	_, _ = Spawn(daemonTestConfig(), Credentials{Password: "pwd"})
+
+	if capturedPath != absExe {
+		t.Fatalf("Spawn 应使用注入的绝对路径 %q，实际交给 exec 的是 %q", absExe, capturedPath)
+	}
+	if !filepath.IsAbs(capturedPath) {
+		t.Fatalf("交给 exec 的路径不是绝对路径: %q", capturedPath)
+	}
+	// 顺带验证 ChildArgs 内部标记仍在，凭据清理逻辑未被本次修改破坏。
+	wantEnvFlag := "--" + ChildFlagName + "=" + ChildEnvFlagValue
+	wantFDFlag := "--" + ChildFlagName + "=" + ChildFDFlagValue
+	lastArg := ""
+	if len(capturedArgs) > 0 {
+		lastArg = capturedArgs[len(capturedArgs)-1]
+	}
+	if lastArg != wantEnvFlag && lastArg != wantFDFlag {
+		t.Fatalf("子进程参数缺少内部标记（期望 %q 或 %q）: %v", wantEnvFlag, wantFDFlag, capturedArgs)
+	}
+}
+
+// TestSpawnNormalizesBareExecutableName 证明“裸名”永不被交给 exec：
+// 注入 selfExecutable 返回裸名 govpn.exe（模拟用户裸敲时 os.Args[0] 的形态），
+// 断言 Spawn 经 filepath.Abs 归一化后使用绝对路径，从源头绕开 ErrDot。
+func TestSpawnNormalizesBareExecutableName(t *testing.T) {
+	t.Setenv("GOVPN_STATE_PATH", filepath.Join(t.TempDir(), "state.json"))
+
+	want, err := filepath.Abs("govpn.exe")
+	if err != nil {
+		t.Fatalf("filepath.Abs 失败: %v", err)
+	}
+	var capturedPath string
+	withSpawnInjection(t,
+		func() (string, error) { return "govpn.exe", nil },
+		func(name string, arg ...string) *exec.Cmd {
+			capturedPath = name
+			return failingCommand(t)
+		})
+
+	_, _ = Spawn(daemonTestConfig(), Credentials{})
+
+	if capturedPath == "govpn.exe" {
+		t.Fatal("Spawn 把裸名 govpn.exe 交给了 exec.Command，会触发 ErrDot")
+	}
+	if capturedPath != want {
+		t.Fatalf("裸名应归一化为 %q，实际 %q", want, capturedPath)
+	}
+	if !filepath.IsAbs(capturedPath) {
+		t.Fatalf("归一化结果不是绝对路径: %q", capturedPath)
+	}
+}
+
+// TestSpawnReportsExecutableResolutionError 验证 os.Executable 失败时 Spawn 返回清晰中文错误，
+// 包装原始错误（errors.Is 可判定），且不会继续调用 exec.Command。
+func TestSpawnReportsExecutableResolutionError(t *testing.T) {
+	t.Setenv("GOVPN_STATE_PATH", filepath.Join(t.TempDir(), "state.json"))
+
+	sentinel := errors.New("模拟 os.Executable 失败")
+	cmdCalled := false
+	withSpawnInjection(t,
+		func() (string, error) { return "", sentinel },
+		func(name string, arg ...string) *exec.Cmd {
+			cmdCalled = true
+			return failingCommand(t)
+		})
+
+	_, err := Spawn(daemonTestConfig(), Credentials{})
+	if err == nil {
+		t.Fatal("获取可执行文件失败时 Spawn 应返回错误")
+	}
+	if !strings.Contains(err.Error(), "获取自身可执行文件路径失败") {
+		t.Fatalf("错误应包含清晰中文说明，实际 %q", err.Error())
+	}
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("错误应保留原始错误链，实际 %v", err)
+	}
+	if cmdCalled {
+		t.Fatal("获取可执行文件失败后不应再调用 exec.Command")
+	}
 }
 
 // TestReadChildConfigRejectsWrongEnv 验证 Windows 降级 env 通道缺负载时给出明确错误。

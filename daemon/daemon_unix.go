@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"syscall"
 
@@ -36,6 +35,11 @@ func Spawn(cfg *config.Config, creds Credentials) (int, error) {
 	if cfg == nil {
 		return 0, fmt.Errorf("daemon: 配置为空")
 	}
+	// 用绝对路径重新执行自身，避免裸敲二进制时 os.Args[0] 为裸名触发 Go 1.19+ ErrDot。
+	exe, err := resolveSelfExecutable()
+	if err != nil {
+		return 0, err
+	}
 	r, w, err := os.Pipe()
 	if err != nil {
 		return 0, fmt.Errorf("daemon: 创建凭据管道失败: %w", err)
@@ -58,7 +62,7 @@ func Spawn(cfg *config.Config, creds Credentials) (int, error) {
 	}
 
 	args := ChildArgs(os.Args[1:], ChildFDFlagValue)
-	cmd := exec.Command(os.Args[0], args...)
+	cmd := newExecCommand(exe, args...)
 	cmd.ExtraFiles = []*os.File{r} // 子进程 fd 3 = r
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setpgid: true}
 	cmd.Stdin = nil

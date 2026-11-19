@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -39,6 +40,30 @@ const (
 
 // ErrAlreadyRunning 表示已有 govpn 实例持有单实例锁（或 PID 仍存活）。
 var ErrAlreadyRunning = errors.New("已有 govpn 实例在运行")
+
+// 可注入变量：默认走真实系统调用，单测替换即可覆盖“绝对路径 / 裸名 / 获取失败”三种场景。
+// 背景：Go 1.19+ 的 ErrDot 安全限制会拒绝执行“不含路径分隔符且在当前目录解析到”的可执行文件
+// （cannot run executable found relative to current directory）。用户裸敲 govpn.exe 时
+// os.Args[0] 恰为裸名，直接交给 exec.Command 会命中该限制，故 Spawn 必须改用绝对路径。
+var (
+	selfExecutable = os.Executable
+	newExecCommand = exec.Command
+)
+
+// resolveSelfExecutable 返回当前进程可执行文件的绝对路径，供 Spawn self re-exec 使用。
+// 追加 filepath.Abs 归一化作为二次保险：即使注入源返回相对裸名，也绝不会把裸名交给
+// exec.Command，从而彻底绕开 ErrDot（os.Executable() 真实返回值本就是绝对路径，此为 no-op）。
+func resolveSelfExecutable() (string, error) {
+	exe, err := selfExecutable()
+	if err != nil {
+		return "", fmt.Errorf("daemon: 获取自身可执行文件路径失败: %w", err)
+	}
+	absExe, err := filepath.Abs(exe)
+	if err != nil {
+		return "", fmt.Errorf("daemon: 归一化自身可执行文件路径失败: %w", err)
+	}
+	return absExe, nil
+}
 
 // Credentials 是需要通过私有通道传给子进程的敏感数据。
 // Password 来自 --password-stdin，Token 来自 env/file/flag 注入结果。

@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"syscall"
 
@@ -39,6 +38,11 @@ func Spawn(cfg *config.Config, creds Credentials) (int, error) {
 	if cfg == nil {
 		return 0, fmt.Errorf("daemon: 配置为空")
 	}
+	// 用绝对路径重新执行自身，避免裸敲 govpn.exe 时 os.Args[0] 为裸名触发 Go 1.19+ ErrDot。
+	exe, err := resolveSelfExecutable()
+	if err != nil {
+		return 0, err
+	}
 	encoded, err := EncodeChildConfigForEnv(BuildChildConfig(cfg, creds))
 	if err != nil {
 		return 0, err
@@ -49,7 +53,7 @@ func Spawn(cfg *config.Config, creds Credentials) (int, error) {
 	}
 
 	args := ChildArgs(os.Args[1:], ChildEnvFlagValue)
-	cmd := exec.Command(os.Args[0], args...)
+	cmd := newExecCommand(exe, args...)
 	cmd.Env = append(os.Environ(), payloadEnvName+"="+encoded)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP | windows.DETACHED_PROCESS,

@@ -12,9 +12,15 @@ import "net"
 // 并供 Web 页面标注能力差异（Windows 无源选路 → 提示 SSH 回包无法完全保护）。
 type PlatformCapability struct {
 	// SourceBasedRouting 表示支持按源选路（Linux ip rule + 独立 table = true）。
+	// 注意：该位保留供历史判断/测试使用；Linux 新版 global 类已改走主表默认路由方案，
+	// 真正决定是否走主表方案的是下面的 PreferMainTableDefault。
 	SourceBasedRouting bool
 	// CanHotSwitchGlobal 表示 global 类策略可运行时热切换而不重连 CSTP 会话。
 	CanHotSwitchGlobal bool
+	// PreferMainTableDefault 表示 global 类使用「主表 TUN 默认路由 + 服务端/LAN 钉物理网关」方案
+	// （用户在 Linux 上手工验证的稳定方案）。Linux 上报 true；Windows 保持零值 false 走原降级路径。
+	// 该位与 SourceBasedRouting 解耦：即使底层仍具备按源选路能力，也不再让 global 走 PBR。
+	PreferMainTableDefault bool
 	// Note 是面向日志/页面的补充说明（如降级原因），不得包含 token/密码。
 	Note string
 }

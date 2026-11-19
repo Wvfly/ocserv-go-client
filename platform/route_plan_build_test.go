@@ -18,8 +18,19 @@ func testRoute(cidr string, via net.IP) model.Route {
 	return model.Route{Dest: *n, Via: via}
 }
 
+// linuxCapability 是新版 Linux 能力：global 类走主表默认路由方案（完全替换 PBR）。
 func linuxCapability() PlatformCapability {
-	return PlatformCapability{SourceBasedRouting: true, CanHotSwitchGlobal: true, Note: "linux ip rule"}
+	return PlatformCapability{
+		SourceBasedRouting:     true,
+		CanHotSwitchGlobal:     true,
+		PreferMainTableDefault: true,
+		Note:                   "linux 主表默认路由 + 服务端/LAN 钉物理网关",
+	}
+}
+
+// legacyPBRCapability 用于覆盖历史 PBR 兼容分支（非 global 类默认不产出该能力）。
+func legacyPBRCapability() PlatformCapability {
+	return PlatformCapability{SourceBasedRouting: true, CanHotSwitchGlobal: true, Note: "legacy pbr"}
 }
 
 func windowsCapability() PlatformCapability {
@@ -36,7 +47,7 @@ func TestBuildPlanFourModes(t *testing.T) {
 	physGW := net.ParseIP("192.168.146.2").To4()
 
 	t.Run("tunnel_only", func(t *testing.T) {
-		plan := BuildPlan(ModeTunnelOnly, server, user, lan, tunIP, physIP, physGW, linuxCapability())
+		plan := BuildPlan(ModeTunnelOnly, server, user, lan, tunIP, physIP, physGW, nil, linuxCapability())
 		if plan.UsePolicyRouting || plan.DefaultRoute != nil || len(plan.PolicyTableRoutes) != 0 {
 			t.Fatalf("tunnel_only 不应有策略路由/默认路由, 实际 %+v", plan)
 		}
@@ -49,7 +60,7 @@ func TestBuildPlanFourModes(t *testing.T) {
 	})
 
 	t.Run("custom", func(t *testing.T) {
-		plan := BuildPlan(ModeCustom, server, user, lan, tunIP, physIP, physGW, linuxCapability())
+		plan := BuildPlan(ModeCustom, server, user, lan, tunIP, physIP, physGW, nil, linuxCapability())
 		if len(plan.TunnelRoutes) != 2 || plan.DefaultRoute != nil || plan.UsePolicyRouting {
 			t.Fatalf("custom 产出异常: %+v", plan)
 		}
@@ -59,15 +70,24 @@ func TestBuildPlanFourModes(t *testing.T) {
 	})
 
 	t.Run("global", func(t *testing.T) {
-		plan := BuildPlan(ModeGlobal, server, user, nil, tunIP, physIP, physGW, linuxCapability())
-		if !plan.UsePolicyRouting || plan.DefaultRoute != nil {
-			t.Fatalf("global(Linux) 应走策略路由且主表默认路由为 nil: %+v", plan)
+		plan := BuildPlan(ModeGlobal, server, user, nil, tunIP, physIP, physGW, nil, linuxCapability())
+		if plan.UsePolicyRouting || len(plan.PolicyTableRoutes) != 0 {
+			t.Fatalf("Linux global 不得再走 PBR: %+v", plan)
 		}
-		if len(plan.PolicyTableRoutes) == 0 || !IsDefaultRouteV4(&plan.PolicyTableRoutes[0]) {
-			t.Fatalf("global 隧道表应含默认路由: %+v", plan.PolicyTableRoutes)
+		if plan.DefaultRoute == nil || !IsDefaultRouteV4(plan.DefaultRoute) {
+			t.Fatalf("Linux global 应产出主表默认路由: %+v", plan.DefaultRoute)
+		}
+		if plan.DefaultRouteMetric != MainTableDefaultMetric {
+			t.Errorf("默认路由 metric = %d, 期望 %d", plan.DefaultRouteMetric, MainTableDefaultMetric)
+		}
+		if !plan.CleanableDefault {
+			t.Error("Linux 主表默认路由应标记为可清理（本项目新建）")
+		}
+		if len(plan.TunnelRoutes) != 2 {
+			t.Errorf("隧道下发网段应保留 2 条, 实际 %d", len(plan.TunnelRoutes))
 		}
 		if len(plan.ExcludeRoutes) != 0 {
-			t.Errorf("global 不应有 LAN 例外, 实际 %d 条", len(plan.ExcludeRoutes))
+			t.Errorf("global 未指定 LAN 例外且无 serverIP 时不应有例外, 实际 %d 条", len(plan.ExcludeRoutes))
 		}
 		if plan.NeedReconnect {
 			t.Error("Linux global 应可热切换, NeedReconnect 应为 false")
@@ -75,22 +95,63 @@ func TestBuildPlanFourModes(t *testing.T) {
 	})
 
 	t.Run("global_exclude_lan", func(t *testing.T) {
-		plan := BuildPlan(ModeGlobalExcludeLAN, server, user, lan, tunIP, physIP, physGW, linuxCapability())
-		if !plan.UsePolicyRouting || plan.DefaultRoute != nil {
+		serverIP := net.ParseIP("203.0.113.9").To4()
+		plan := BuildPlan(ModeGlobalExcludeLAN, server, user, lan, tunIP, physIP, physGW, serverIP, linuxCapability())
+		if plan.UsePolicyRouting || plan.DefaultRoute == nil || plan.DefaultRouteMetric != MainTableDefaultMetric {
 			t.Fatalf("global_exclude_lan(Linux) 产出异常: %+v", plan)
 		}
-		if len(plan.ExcludeRoutes) != 2 {
-			t.Fatalf("LAN 例外应为 2 条, 实际 %d: %+v", len(plan.ExcludeRoutes), plan.ExcludeRoutes)
+		// 服务端 /32 必须排第一，随后是 LAN 例外；总数 = 1 + 2。
+		if len(plan.ExcludeRoutes) != 3 {
+			t.Fatalf("例外应为 服务端/32 + 2 条 LAN = 3 条, 实际 %d: %+v", len(plan.ExcludeRoutes), plan.ExcludeRoutes)
+		}
+		if !isServerPinRoute(plan.ExcludeRoutes[0], serverIP) {
+			t.Fatalf("服务端 /32 必须排在最前（先于默认路由下发）: %+v", plan.ExcludeRoutes[0])
 		}
 		if len(plan.ExceptionRoutes) != len(plan.ExcludeRoutes) {
 			t.Error("ExceptionRoutes 应与 ExcludeRoutes 保持一致（兼容字段）")
 		}
 		for _, r := range plan.ExcludeRoutes {
 			if !r.Via.Equal(physGW) {
-				t.Errorf("LAN 例外应钉住物理网关 %v, 实际 %v", physGW, r.Via)
+				t.Errorf("例外应钉住物理网关 %v, 实际 %v", physGW, r.Via)
 			}
 		}
 	})
+}
+
+// TestBuildPlanMainTableServerPinGuards 验证服务端 /32 只对合法 IPv4 生效，
+// 避免 nil / 0.0.0.0 / IPv6 被误钉住误伤流量。
+func TestBuildPlanMainTableServerPinGuards(t *testing.T) {
+	physGW := net.ParseIP("192.168.146.2").To4()
+	for _, serverIP := range []net.IP{nil, net.IPv4zero.To4(), net.IPv6loopback} {
+		plan := BuildPlan(ModeGlobalExcludeLAN, nil, nil, []string{"10.0.0.0/8"},
+			nil, nil, physGW, serverIP, linuxCapability())
+		for _, r := range plan.ExcludeRoutes {
+			if IsDefaultRouteV4(&r) {
+				t.Fatalf("例外中绝不可含默认路由: %+v", plan.ExcludeRoutes)
+			}
+			if r.Dest.String() == "0.0.0.0/32" || r.Dest.String() == "::1/128" {
+				t.Fatalf("非法 serverIP 不得生成 /32 例外: %s", r.Dest.String())
+			}
+		}
+		if len(plan.ExcludeRoutes) != 1 {
+			t.Fatalf("非法 serverIP 时只应有 1 条 LAN 例外, 实际 %d", len(plan.ExcludeRoutes))
+		}
+	}
+}
+
+// TestBuildPlanLegacyPBRBranch 保持历史兼容分支可覆盖（崩溃残留清理仍依赖它）。
+func TestBuildPlanLegacyPBRBranch(t *testing.T) {
+	plan := BuildPlan(ModeGlobalExcludeLAN, []model.Route{testRoute("10.10.5.0/24", nil)}, nil,
+		[]string{"10.0.0.0/8"}, nil, nil, nil, nil, legacyPBRCapability())
+	if !plan.UsePolicyRouting {
+		t.Fatal("历史 PBR 分支应启用 UsePolicyRouting")
+	}
+	if len(plan.PolicyTableRoutes) == 0 || !IsDefaultRouteV4(&plan.PolicyTableRoutes[0]) {
+		t.Fatalf("历史 PBR 隧道表应含默认路由: %+v", plan.PolicyTableRoutes)
+	}
+	if plan.DefaultRoute != nil {
+		t.Fatal("历史 PBR 分支主表默认路由应保持 nil")
+	}
 }
 
 // TestBuildPlanNonGlobalNeverEmitsDefault 是架构红线守护测试：
@@ -104,7 +165,7 @@ func TestBuildPlanNonGlobalNeverEmitsDefault(t *testing.T) {
 	serverSets := [][]model.Route{nil, {}, {defaultRoute}, {defaultRoute, split}, {defaultWithGW}}
 	userSets := [][]model.Route{nil, {defaultRoute}, {split, defaultRoute}}
 	lanSets := [][]string{nil, {"0.0.0.0/0"}, {"10.0.0.0/8", "0.0.0.0/0"}, {"::/0"}}
-	caps := []PlatformCapability{linuxCapability(), windowsCapability(), {}}
+	caps := []PlatformCapability{linuxCapability(), windowsCapability(), {}, legacyPBRCapability()}
 	modes := []string{ModeTunnelOnly, ModeCustom, "", "  ", "bogus", "tunnel_only "}
 
 	cases := 0
@@ -113,7 +174,7 @@ func TestBuildPlanNonGlobalNeverEmitsDefault(t *testing.T) {
 			for _, userSet := range userSets {
 				for _, lanSet := range lanSets {
 					for _, cap := range caps {
-						plan := BuildPlan(mode, serverSet, userSet, lanSet, nil, nil, nil, cap)
+						plan := BuildPlan(mode, serverSet, userSet, lanSet, nil, nil, nil, nil, cap)
 						cases++
 						if plan.UsePolicyRouting {
 							t.Fatalf("mode=%q: 非 global 不得启用策略路由", mode)
@@ -140,16 +201,22 @@ func TestBuildPlanNonGlobalNeverEmitsDefault(t *testing.T) {
 	t.Logf("红线矩阵通过：%d 组输入，非 global 策略均无默认路由", cases)
 }
 
-// TestBuildPlanGlobalCapabilityDegradation 验证 Windows 降级路径。
+// TestBuildPlanGlobalCapabilityDegradation 验证 Windows 降级路径零回退。
 func TestBuildPlanGlobalCapabilityDegradation(t *testing.T) {
 	server := []model.Route{testRoute("10.10.5.0/24", nil)}
-	plan := BuildPlan(ModeGlobal, server, nil, nil, nil, nil, nil, windowsCapability())
+	plan := BuildPlan(ModeGlobal, server, nil, nil, nil, nil, nil, nil, windowsCapability())
 
 	if plan.UsePolicyRouting {
 		t.Error("无源选路能力时 UsePolicyRouting 应为 false")
 	}
 	if plan.DefaultRoute == nil || !IsDefaultRouteV4(plan.DefaultRoute) {
 		t.Fatalf("Windows global 降级应产生主表默认路由: %+v", plan.DefaultRoute)
+	}
+	if plan.CleanableDefault {
+		t.Error("Windows 降级的默认路由是网络命脉，绝不可标记为可清理")
+	}
+	if plan.DefaultRouteMetric != 0 {
+		t.Error("Windows 降级路径不得改动默认路由 metric（由 Windows 执行层自己的常量处理）")
 	}
 	if !plan.NeedReconnect {
 		t.Error("Windows global 降级应标记 NeedReconnect")
@@ -167,7 +234,7 @@ func TestBuildPlanLANExcludeFiltering(t *testing.T) {
 	physGW := net.ParseIP("192.168.146.2").To4()
 	plan := BuildPlan(ModeGlobalExcludeLAN, nil, nil,
 		[]string{"0.0.0.0/0", "10.0.0.0/8", "bad-cidr", "172.16.0.0/12", "10.1.0.0/8", "::/0"},
-		nil, nil, physGW, linuxCapability())
+		nil, nil, physGW, nil, linuxCapability())
 
 	if len(plan.ExcludeRoutes) != 2 {
 		t.Fatalf("期望 2 条 LAN 例外, 实际 %d: %+v", len(plan.ExcludeRoutes), plan.ExcludeRoutes)
@@ -215,7 +282,7 @@ func TestPlatformExecutorOptionalInterface(t *testing.T) {
 	if got.Capability() != wantCap {
 		t.Errorf("Capability() = %+v, 期望 %+v", got.Capability(), wantCap)
 	}
-	plan := BuildPlan(ModeTunnelOnly, nil, nil, nil, nil, nil, nil, wantCap)
+	plan := BuildPlan(ModeTunnelOnly, nil, nil, nil, nil, nil, nil, nil, wantCap)
 	if err := got.ApplyPlan(&plan); err != nil {
 		t.Fatalf("ApplyPlan() 失败: %v", err)
 	}

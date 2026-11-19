@@ -38,13 +38,14 @@ func AsNetworkDiagnostics(pf any) (NetworkDiagnostics, bool) {
 // PlanSnapshotFromPlan 把一次策略计划转成资源摘要（纯函数，无副作用）。
 //
 // 摘要严格对应 route_linux.go buildPlanResources 实际下发的资源：
-//   - Rules      : physIP/32 → table 100 priority 100；tunIP/32 → table 101 priority 101
-//   - TableRoutes: table 100 的默认路由（via 原网关）、table 101 的隧道默认+下发网段
-//   - MainRoutes : 服务端 /32 钉住（via 原网关）、LAN 例外（via 原网关）
-//   - OtherRoutes: 仅诊断不清理的项（TUN 具体网段、Windows 降级的主表默认路由）
+//   - Rules      : 历史 PBR 的 physIP/32 → table 100、tunIP/32 → table 101
+//   - TableRoutes: 历史 PBR 的 table 100/101 路由
+//   - MainRoutes : 服务端 /32 钉住、LAN 例外；Linux 主表方案的可清理 TUN 默认路由
+//     （Origin="tunnel-default"，rescue 需同时校验 TunName 对应的出接口）
+//   - OtherRoutes: 仅诊断不清理的项（TUN 具体网段、Windows 降级的默认路由）
 //
-// 安全红线：0.0.0.0/0 默认路由永不进入 MainRoutes；Windows 降级的 DefaultRoute
-// 只记入 OtherRoutes，rescue 绝不删除主表默认路由。
+// 安全红线：Windows 降级 DefaultRoute 只记入 OtherRoutes（禁止清理）；
+// 只有 plan.CleanableDefault=true（Linux 新建的 TUN 默认路由）才进入可清理集合。
 func PlanSnapshotFromPlan(plan *RoutePlan, tunIP, physIP, physGW, serverIP net.IP) *diagnostics.PlanSnapshot {
 	if plan == nil {
 		return nil
@@ -58,6 +59,8 @@ func PlanSnapshotFromPlan(plan *RoutePlan, tunIP, physIP, physGW, serverIP net.I
 		PhysIP: ipText(physIP),
 		TunIP:  ipText(tunIP),
 		PhysGW: ipText(physGW),
+		// Linux 主表方案的可清理默认路由标记；Windows 恒 false。
+		TunnelDefaultRoute: plan.CleanableDefault,
 	}
 	if plan.UsePolicyRouting {
 		if cidr := hostCIDR(physIP); cidr != "" {
@@ -80,21 +83,35 @@ func PlanSnapshotFromPlan(plan *RoutePlan, tunIP, physIP, physGW, serverIP net.I
 			Table: TunnelRouteTableID, DestCIDR: routeDestCIDR(r), Via: ipText(r.Via),
 		})
 	}
-	// 服务端 /32 钉住：buildPlanResources 把它加在主表（未设 Table），需单独记录以便精确清理。
-	if plan.UsePolicyRouting {
+	hasServerPin := false
+	for _, r := range plan.ExcludeRoutes {
+		if IsDefaultRouteV4(&r) {
+			continue // 红线兜底：默认路由绝不作为普通例外记录（单独按 CleanableDefault 处理）
+		}
+		origin := "lan-exclude"
+		if isServerPinRoute(r, serverIP) {
+			origin = "server-pin"
+			hasServerPin = true
+		}
+		// Via 以执行层实际使用的网关为准：主表方案里 BuildPlan 时的 physGW 快照可能为空，
+		// 真实网关由 DiscoverContext 解析后回填到本参数；不记网关会让 rescue 只能按 CIDR 模糊匹配。
+		via := r.Via
+		if via == nil || via.To4() == nil {
+			via = physGW
+		}
+		snap.MainRoutes = append(snap.MainRoutes, diagnostics.MainRouteSpec{
+			DestCIDR: routeDestCIDR(r), Via: ipText(via), Origin: origin,
+		})
+	}
+	// 历史 PBR 分支的服务端 /32 由执行层按 ctx.ServerIP 单独下发，未进 ExcludeRoutes：
+	// 这里补记一条，确保崩溃后 rescue 仍能精确清理（主表方案已在上面包含，不重复记）。
+	// 仅 PBR 分支补记，避免给 tunnel_only/custom 计划记一条从未下发的假路由。
+	if !hasServerPin && plan.UsePolicyRouting {
 		if cidr := hostCIDR(serverIP); cidr != "" {
 			snap.MainRoutes = append(snap.MainRoutes, diagnostics.MainRouteSpec{
 				DestCIDR: cidr, Via: ipText(physGW), Origin: "server-pin",
 			})
 		}
-	}
-	for _, r := range plan.ExcludeRoutes {
-		if IsDefaultRouteV4(&r) {
-			continue // 红线兜底：默认路由绝不作为可清理的例外记录
-		}
-		snap.MainRoutes = append(snap.MainRoutes, diagnostics.MainRouteSpec{
-			DestCIDR: routeDestCIDR(r), Via: ipText(r.Via), Origin: "lan-exclude",
-		})
 	}
 	// TUN 具体网段没有下一跳，无法与用户的同 CIDR 路由区分 → 只记录不清理（宁可漏删）。
 	for _, r := range plan.TunnelRoutes {
@@ -103,11 +120,38 @@ func PlanSnapshotFromPlan(plan *RoutePlan, tunIP, physIP, physGW, serverIP net.I
 		}
 		snap.OtherRoutes = append(snap.OtherRoutes, routeDestCIDR(r))
 	}
-	// Windows 无源选路降级时 DefaultRoute 落在主表：这是网络命脉，绝不列入清理目标。
+	// 主表默认路由分流：
+	//   - Linux 新建的 TUN 默认路由（CleanableDefault=true）：进入 MainRoutes 可精确清理，
+	//     Via 留空（on-link dev TUN），rescue 额外用 TunName + LinkIndex 硬闸校验；
+	//   - Windows 降级默认路由：网络命脉，只记 OtherRoutes，rescue 绝不删除。
 	if plan.DefaultRoute != nil {
-		snap.OtherRoutes = append(snap.OtherRoutes, "主表默认路由(禁止清理):"+routeDestCIDR(*plan.DefaultRoute))
+		if plan.CleanableDefault && IsDefaultRouteV4(plan.DefaultRoute) {
+			snap.MainRoutes = append(snap.MainRoutes, diagnostics.MainRouteSpec{
+				DestCIDR: routeDestCIDR(*plan.DefaultRoute), Origin: "tunnel-default",
+			})
+		} else {
+			snap.OtherRoutes = append(snap.OtherRoutes,
+				"主表默认路由(禁止清理):"+routeDestCIDR(*plan.DefaultRoute))
+		}
 	}
 	return snap
+}
+
+// isServerPinRoute 判断一条例外是否为服务端 /32 钉住路由。
+// 只认掩码严格 /32 且 IP 精确等于 serverIP 的条目，避免把同段的 LAN 例外误标成服务端钉住。
+func isServerPinRoute(r model.Route, serverIP net.IP) bool {
+	if serverIP == nil || serverIP.To4() == nil || r.Dest.IP == nil || r.Dest.Mask == nil {
+		return false
+	}
+	ones, bits := r.Dest.Mask.Size()
+	return bits == 32 && ones == 32 && sameIPv4(r.Dest.IP, serverIP)
+}
+
+// sameIPv4 比较两个 IP 的 IPv4 形式（兼容 4/16 字节表示）；任一方非 IPv4 返回 false。
+// 本文件无 build tag，不能复用 route_linux.go 的 ip4Equal，故提供跨平台同名语义的本地判据。
+func sameIPv4(a, b net.IP) bool {
+	a4, b4 := a.To4(), b.To4()
+	return a4 != nil && b4 != nil && a4.Equal(b4)
 }
 
 // hostCIDR 把单个 IPv4 转成 /32 CIDR 文本；非法/空 IP 返回空串。

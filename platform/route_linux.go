@@ -283,13 +283,6 @@ func (p *linuxPlatform) addRouteWithUndo(ops linkOperator, route *netlink.Route,
 	return nil
 }
 
-func routeDst(route *netlink.Route) string {
-	if route == nil || route.Dst == nil {
-		return "<nil>"
-	}
-	return route.Dst.String()
-}
-
 // policyRule 构造 "from <ip>/32 table <table> pref <priority>" 的 IPv4 源选路规则。
 func policyRule(src net.IP, table, priority int) *netlink.Rule {
 	rule := netlink.NewRule()
@@ -368,8 +361,63 @@ func (p *linuxPlatform) discoverPhysicalLinkIndex(ops linkOperator, wantGW net.I
 	return 0
 }
 
+// addTunnelDefaultRouteWithUndo 添加一条已由 buildMainTableOps 构造好的 TUN 默认路由并压入 undo。
+//
+// netlink.Route.Priority（RTA_PRIORITY）即 metric，buildMainTableOps 已显式设置，此处不再改写。
+// EEXIST 只在现存路由与本次 TUN 出接口精确匹配时认领（上次崩溃残留），
+// 纳入 state/undo 供 ClearPlan 清理；不匹配时跳过且不认领，绝不碰用户物理默认路由。
+func (p *linuxPlatform) addTunnelDefaultRouteWithUndo(ops linkOperator, route *netlink.Route,
+	state *routeExecutionState, undo *[]routeUndo) error {
+	tunIndex := route.LinkIndex
+	if err := ops.RouteAdd(route); err != nil {
+		if !errors.Is(err, syscall.EEXIST) {
+			return fmt.Errorf("添加主表默认路由 %s dev tun metric=%d 失败: %w",
+				routeDst(route), route.Priority, err)
+		}
+		routes, listErr := ops.RouteList(nil, netlink.FAMILY_V4)
+		if listErr == nil {
+			for i := range routes {
+				if isProjectTunnelDefault(&routes[i], tunIndex) {
+					logger.WithStage(logger.StageTUN).Warnf(
+						"默认路由 %s dev tun(index=%d) 已存在且精确匹配本项目，纳入状态管理", routeDst(route), tunIndex)
+					state.routes = append(state.routes, route)
+					*undo = append(*undo, routeUndo{link: ops, route: route})
+					return nil
+				}
+			}
+		}
+		logger.WithStage(logger.StageTUN).Warnf(
+			"默认路由 %s 已存在但不匹配本项目 TUN 出接口，跳过且不认领（避免误删用户默认路由）", routeDst(route))
+		return nil
+	}
+	state.routes = append(state.routes, route)
+	*undo = append(*undo, routeUndo{link: ops, route: route})
+	return nil
+}
+
+// planNeedsLooseRpFilter 判断本次计划是否需要先把 rp_filter 切到 loose。
+// 旧 PBR 方案与非对称的主表默认路由方案都需要；tunnel_only/custom 不触碰系统 sysctl。
+func planNeedsLooseRpFilter(plan *RoutePlan) bool {
+	if plan == nil {
+		return false
+	}
+	if plan.UsePolicyRouting {
+		return true
+	}
+	return plan.DefaultRoute != nil && IsDefaultRouteV4(plan.DefaultRoute)
+}
+
 // buildPlanResources 按“先加”语义创建新计划的全部资源，并返回逆序 undo 栈。
 // 任一步失败时返回已积累的 undo，由 ApplyPlan 统一回滚。
+//
+// 顺序铁律（Linux global 主表方案，用户真机验证；rp_filter 由 ApplyPlan 在调用本函数前处理）：
+//
+//	① rp_filter → loose（先于一切路由写入）
+//	② 服务端 /32 + LAN 例外 → 物理网关 + 物理出接口 LinkIndex
+//	③ 服务端下发的具体网段 → TUN
+//	④ 最后才加 0.0.0.0/0 dev TUN metric 50（防止中途控制通道/SSH 被劫持）
+//
+// state.routes 按上述顺序登记，clearState 逆序删除时默认路由最先被删。
 func (p *linuxPlatform) buildPlanResources(plan *RoutePlan) (*routeExecutionState, []routeUndo, error) {
 	state := &routeExecutionState{}
 	var undo []routeUndo
@@ -381,6 +429,38 @@ func (p *linuxPlatform) buildPlanResources(plan *RoutePlan) (*routeExecutionStat
 		return state, undo, fmt.Errorf("%w: 策略路由查找 TUN %q 失败: %v", ErrTunnelSetup, p.devName, err)
 	}
 	tunIndex := link.Attrs().Index
+
+	// ===== Linux global 主表默认路由方案（完全替换 PBR） =====
+	// BuildPlan 在 cap.PreferMainTableDefault=true 时产出此形态；默认路由只在最后添加。
+	if plan.DefaultRoute != nil && IsDefaultRouteV4(plan.DefaultRoute) {
+		ctx, err := p.resolveRouteContext(pol)
+		if err != nil {
+			return state, undo, err
+		}
+		state.ctx = ctx
+
+		// 物理网关以外层解析的 ctx.PhysGW 为准：BuildPlan 时的 physGW 快照可能为空
+		// （session 注入 ConfigSnapshot 时还未做发现），执行层必须用真实发现的网关。
+		physGW := ctx.PhysGW
+		physIndex := p.discoverPhysicalLinkIndex(ops, physGW)
+
+		// ② ③ ④ 严格顺序由纯函数 buildMainTableOps 保证（本机可单测）：
+		// 服务端/32 + LAN 例外 → 隧道具体网段 → 最后才加 TUN 默认路由。
+		mainOps := buildMainTableOps(plan, physGW, physIndex, tunIndex)
+		for i := range mainOps {
+			route := mainOps[i].Route // 拷贝：undo 需持有独立对象
+			if mainOps[i].Kind == "default" {
+				if err := p.addTunnelDefaultRouteWithUndo(ops, &route, state, &undo); err != nil {
+					return state, undo, err
+				}
+				continue
+			}
+			if err := p.addRouteWithUndo(ops, &route, state, &undo); err != nil {
+				return state, undo, err
+			}
+		}
+		return state, undo, nil
+	}
 
 	if plan.UsePolicyRouting {
 		ctx, err := p.resolveRouteContext(pol)
@@ -536,8 +616,10 @@ func deleteProjectOrphanRules(pol policyOps, ctx RouteContext, known map[string]
 // 只删除能够确认为本项目、却未被任何 state 认领的孤儿 rule 与 table 100/101 路由。
 //
 // 安全约束：
-//   - 只认 isProjectRule 严格匹配的三元组，同 table 不同 src / 非 /32 / 非 100/101 优先级一律不动；
-//   - 只清理 table 100/101 内的孤儿路由，主表（含默认路由）永不触碰；
+//   - 只清理 table 100/101 内的孤儿路由；主表只清理「Dst=/0 + 无网关 + LinkIndex==当前 TUN」
+//     的本项目默认路由，用户原有物理默认路由（带网关、不同出接口）永不触碰；
+//   - 历史 PBR 的孤儿 rule 扫描保留为兼容安全网：新方案不再下发 rule，但它能顺手清理
+//     老版本崩溃残留，且对零残留的新方案是无副作用的空操作；
 //   - 清理失败暂存的 orphaned state 仍视为“已认领”，自检不会重复删除它们；
 //   - 注入的 policyOps 未实现 ruleLister 时跳过规则自检（既有 fake 零改动），只做路由自检。
 func (p *linuxPlatform) auditResidual(state *routeExecutionState) {
@@ -606,6 +688,25 @@ func (p *linuxPlatform) auditResidual(state *routeExecutionState) {
 		logger.WithStage(logger.StageTUN).Warnf(
 			"自检发现并清理本项目孤儿路由: %s(table=%d)", routeDst(r), r.Table)
 	}
+
+	// 3) 主表残留的 TUN 默认路由：只认 isProjectTunnelDefault 四重硬闸
+	//    （main 表 + 0.0.0.0/0 + 无网关 + LinkIndex==当前 TUN）。
+	//    用户原有物理默认路由带网关且出口不同，绝不会被误删。
+	//    历史 rule / table 100/101 残留仍由上面两步按精确身份键清理。
+	if link, linkErr := ops.LinkByName(p.devName); linkErr == nil {
+		tunIndex := link.Attrs().Index
+		for i := range routes {
+			r := &routes[i]
+			if !isProjectTunnelDefault(r, tunIndex) || knownRoutes[routeIdentity(r)] {
+				continue
+			}
+			if err := ops.RouteDel(r); err != nil && !errors.Is(err, syscall.ENOENT) {
+				logger.WithStage(logger.StageTUN).Warnf("自检清理残留 TUN 默认路由失败: %v", err)
+				continue
+			}
+			logger.WithStage(logger.StageTUN).Warnf("自检发现并清理本项目残留的 TUN 默认路由（metric=%d）", r.Priority)
+		}
+	}
 }
 
 // ApplyPlan 原子应用路由计划：先加新资源，成功后删除旧计划；失败逆序回滚新资源。
@@ -621,9 +722,24 @@ func (p *linuxPlatform) ApplyPlan(plan *RoutePlan) error {
 	p.routeMu.Lock()
 	defer p.routeMu.Unlock()
 
+	// 【顺序铁律 ①】rp_filter 必须在任何路由写入之前切到 loose。
+	// 主表 TUN 默认路由与非对称的旧 PBR 一样会因 strict(1) 丢弃回包导致真机断网。
+	// best-effort：读/写 sysctl 失败只告警，不阻断连接；非 global 计划恢复原值。
+	loose := planNeedsLooseRpFilter(plan)
+	if loose {
+		ctx, _ := p.resolveRouteContext(p.policyOpsOrDefault())
+		p.ensureRpFilterLoose(ctx, plan.RequestedMode)
+	} else {
+		p.restoreRpFilter()
+	}
+
 	state, undo, err := p.buildPlanResources(plan)
 	if err != nil {
 		p.rollback(undo)
+		// 没有旧计划依赖 loose 时回滚 rp_filter，避免失败路径留下无主改动。
+		if loose && p.routeState == nil {
+			p.restoreRpFilter()
+		}
 		return err
 	}
 	old := p.routeState
@@ -637,15 +753,7 @@ func (p *linuxPlatform) ApplyPlan(plan *RoutePlan) error {
 	logger.WithStage(logger.StageTUN).Infof("策略路由已应用 mode=%q sourceBased=%t rules=%d routes=%d",
 		plan.RequestedMode, plan.UsePolicyRouting, len(state.rules), len(state.routes))
 
-	// rp_filter（核心修复）：按源选路启用后，内核 max(all, iface)=strict(1) 会丢弃
-	// 非对称流导致真机断网；这里把 strict 调为 loose 并记住原值，切回非 PBR 时恢复。
-	// 全程 best-effort：写 sysctl 失败只告警，不回滚已落地的路由、不阻断连接。
-	if plan.UsePolicyRouting {
-		p.ensureRpFilterLoose(state.ctx, plan.RequestedMode)
-	} else {
-		p.restoreRpFilter()
-	}
-
+	// rp_filter 已在路由写入前处理完毕，此处不重复调用（避免顺序颠倒）。
 	// 切换完成自检：只读列举并精确清理可能从上次崩溃/EEXIST 漏登记遗留的孤儿资源。
 	p.auditResidual(state)
 	return nil
@@ -678,12 +786,15 @@ func (p *linuxPlatform) ClearPlan() error {
 	return firstErr
 }
 
-// Capability 上报 Linux 能力：支持按源选路与 global 热切换。
+// Capability 上报 Linux 能力：global 类走主表默认路由方案（完全替换 PBR），可热切换。
+// SourceBasedRouting 保留 true 仅供历史判断/兼容测试；真正的选择位是 PreferMainTableDefault。
 func (p *linuxPlatform) Capability() PlatformCapability {
 	return PlatformCapability{
-		SourceBasedRouting: true,
-		CanHotSwitchGlobal: true,
-		Note:               "Linux ip rule + 独立 table 100/101：SSH 回包源=物理 IP，永不进隧道",
+		SourceBasedRouting:     true,
+		CanHotSwitchGlobal:     true,
+		PreferMainTableDefault: true,
+		Note: "Linux global：主表 TUN 默认路由 metric=50 + 服务端/LAN 钉物理网关；" +
+			"rp_filter loose 自动调整并在断开时恢复",
 	}
 }
 

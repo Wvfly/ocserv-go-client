@@ -6,7 +6,8 @@
 // 清理对象严格限定为本项目资源：
 //  1. ip rule：仅快照记录的三元组（src/32 + table 100/101 + priority 100/101）；
 //  2. table 100/101：按专用 table 号先 RouteList 再逐条 RouteDel（等价 flush）；
-//  3. 主表例外：仅快照记录且 CIDR+网关精确匹配的条目；默认路由硬过滤。
+//  3. 主表例外：仅快照记录且 CIDR+网关精确匹配的条目；默认路由硬过滤，
+//     唯一例外是快照明确标记 TunnelDefaultRoute 且 TunName 解析出的出接口精确匹配；
 //
 // 无快照时 rule 部分只告警不猜测，主表部分也不盲删——宁可漏删，不可误断网。
 package platform
@@ -101,12 +102,26 @@ func (p *linuxPlatform) CleanResidual(snap *diagnostics.PlanSnapshot) diagnostic
 		report.Removed = append(report.Removed, "已删除 "+desc)
 	}
 
-	// 4) 主表残留例外：只删快照里有记录、且 CIDR+网关同时匹配的条目。
+	// 4) 主表残留例外：只删快照里有记录、且 CIDR+网关精确匹配的条目。
+	//    TUN 默认路由是唯一放行的 /0：必须快照明确标记 + 能解析出 TUN ifindex +
+	//    实际路由无网关且 LinkIndex 精确相等，三重硬闸缺一不可（用户物理默认路由带网关）。
 	if snap != nil {
-		for _, spec := range snap.MainRoutes {
-			if isDefaultCIDR(spec.DestCIDR) {
+		tunIndex := 0
+		if snap.TunnelDefaultRoute && snap.TunName != "" {
+			if link, e := ops.LinkByName(snap.TunName); e == nil {
+				tunIndex = link.Attrs().Index
+			} else {
 				report.Warnings = append(report.Warnings,
-					fmt.Sprintf("拒绝删除主表默认路由 %s（网络命脉，永不清理）", spec.DestCIDR))
+					fmt.Sprintf("解析 TUN %s 出接口失败，跳过主表默认路由清理: %v", snap.TunName, e))
+			}
+		}
+		for _, spec := range snap.MainRoutes {
+			isDefault := isDefaultCIDR(spec.DestCIDR)
+			isTunDefault := isDefault && spec.Origin == "tunnel-default" &&
+				snap.TunnelDefaultRoute && tunIndex > 0
+			if isDefault && !isTunDefault {
+				report.Warnings = append(report.Warnings,
+					fmt.Sprintf("拒绝删除主表默认路由 %s（非本项目 TUN 默认路由，网络命脉永不清理）", spec.DestCIDR))
 				continue
 			}
 			wantCIDR, ok := normalizeCIDR(spec.DestCIDR)
@@ -135,15 +150,24 @@ func (p *linuxPlatform) CleanResidual(snap *diagnostics.PlanSnapshot) diagnostic
 				if !ok || gotCIDR != wantCIDR {
 					continue
 				}
-				// 快照未记录网关时只按 CIDR 匹配（如 on-link 残留）；有网关必须一致，
-				// 避免误删用户自己配置的同网段不同出口路由。
-				if wantGW != nil && (r.Gw == nil || !r.Gw.Equal(wantGW)) {
+				if isTunDefault {
+					// 硬闸：默认路由必须 on-link（无网关）且精确指向本次 TUN 出接口。
+					// 用户物理默认路由有网关、出接口不同，三个条件不可能同时满足。
+					if r.Gw != nil || r.LinkIndex != tunIndex {
+						continue
+					}
+				} else if wantGW != nil && (r.Gw == nil || !r.Gw.Equal(wantGW)) {
+					// 快照未记录网关时只按 CIDR 匹配（如 on-link 残留）；有网关必须一致，
+					// 避免误删用户自己配置的同网段不同出口路由。
 					continue
 				}
-				// 不按 LinkIndex 匹配：重启后 ifindex 可能变化，按 index 匹配会删不掉。
+				// 普通例外不按 LinkIndex 匹配：重启后 ifindex 可能变化，按 index 匹配会删不掉。
 				desc := fmt.Sprintf("主表残留路由 %s", wantCIDR)
 				if spec.Via != "" {
 					desc += " via " + spec.Via
+				}
+				if isTunDefault {
+					desc = fmt.Sprintf("主表残留 TUN 默认路由 dev %s(index=%d)", snap.TunName, tunIndex)
 				}
 				if err := ops.RouteDel(r); err != nil && !errors.Is(err, syscall.ENOENT) {
 					report.Warnings = append(report.Warnings, fmt.Sprintf("删除 %s 失败: %v", desc, err))

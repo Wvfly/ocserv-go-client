@@ -162,7 +162,7 @@ func (m *PolicyManager) applyLocked(ctx context.Context, p Policy) ApplyResult {
 	}
 	plan := platform.BuildPlan(string(next.Mode), m.base.ServerRoutes,
 		rulesToRoutes(next.Rules), next.LANExcludes,
-		m.base.TunnelIP, m.base.PhysIP, m.base.PhysGW, capability)
+		m.base.TunnelIP, m.base.PhysIP, m.base.PhysGW, m.base.ServerIP, capability)
 
 	// 红线断言：非 global 策略的任何计划字段都不得出现 0.0.0.0/0。
 	if !IsGlobalMode(next.Mode) && platform.PlanHasDefaultV4(&plan) {
@@ -201,6 +201,9 @@ func (m *PolicyManager) applyLocked(ctx context.Context, p Policy) ApplyResult {
 			}
 		}
 		rec.Snapshot = platform.PlanSnapshotFromPlan(&plan, tunIP, physIP, physGW, m.base.ServerIP)
+		// TUN 设备名用于 rescue 精确识别「本项目新建的 TUN 默认路由」出接口，
+		// 与用户原有物理默认路由（带网关、不同出接口）严格区分。
+		rec.Snapshot.TunName = m.base.TunnelName
 		// rp_filter 前后值随快照落盘：崩溃后可从 diagnostics.log 直接看到改动。
 		if rpm, ok := m.exec.(platform.RpFilterManager); ok {
 			rec.Snapshot.RpFilter = rpm.Adjustment()

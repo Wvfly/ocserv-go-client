@@ -72,6 +72,12 @@ type PlanSnapshot struct {
 	TunIP  string `json:"tun_ip,omitempty"`
 	PhysGW string `json:"phys_gw,omitempty"`
 
+	// TunnelDefaultRoute 标记本项目在 Linux 主表新建了指向 TUN 的默认路由（metric 50）。
+	// 与用户原有物理默认路由（带网关、不同出接口）严格区分；只有此位为 true 且
+	// TunName 解析出的出接口与路由 LinkIndex 一致时，rescue 才允许清理默认路由。
+	TunnelDefaultRoute bool   `json:"tunnel_default_route,omitempty"`
+	TunName            string `json:"tun_name,omitempty"`
+
 	// RpFilter 记录按源选路启用时 rp_filter 的调整前后值；无策略路由时为 nil。
 	RpFilter *RpFilterSnapshot `json:"rp_filter,omitempty"`
 }

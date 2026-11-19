@@ -3,8 +3,8 @@
 // 本文件无 build tag，仅依赖标准库 net 与 model，跨平台可编译、可单测。
 //
 // 安全红线（H1 / v1.6 SSH 修复）：非 global 策略绝不产生 0.0.0.0/0 默认路由；
-// global 类的默认路由只出现在策略表（PolicyTableRoutes）或明确降级的 Windows 主表，
-// 永不进入 TunnelRoutes / ExcludeRoutes 等主表下发路径。
+// global 类的默认路由只出现在「Linux 主表 TUN 默认路由（metric 50）」或 Windows 主表降级，
+// 且必定伴随服务端 /32 + LAN 例外钉物理网关，SSH 回包不进隧道。
 // IsDefaultRouteV4 是该红线的唯一判据，任何策略分支都必须经它过滤。
 //
 // PlanFullTunnel 是 v1.7 遗留入口，保持原语义（恒返回空计划）不变；
@@ -30,7 +30,7 @@ const (
 )
 
 // 策略路由 table / rule 优先级约定（ARCHITECTURE_WEBUI §4.3）。
-// 供 T02 执行层使用；本文件只声明常量，不触碰内核。
+// 仅供历史 PBR 分支与崩溃残留清理使用；Linux global 类新版方案不再下发这些规则。
 const (
 	// PhysicalRouteTableID 是原物理出接口路由表（源 IP = 物理网卡 IP 时命中）。
 	PhysicalRouteTableID = 100
@@ -42,20 +42,32 @@ const (
 	TunnelRulePriority = 101
 )
 
+// MainTableDefaultMetric 是 Linux global 类主表 TUN 默认路由的显式 metric。
+// 必须小于用户原有物理默认路由的 metric（通常 100），同时最长前缀例外
+// （服务端 /32、LAN 段）优先于任何 /0，从而在不劫持 SSH/CSTP 回包的前提下接管全局流量。
+const MainTableDefaultMetric = 50
+
 // RoutePlan 表示一次连接最终应落地的路由决策结果。
 type RoutePlan struct {
-	// UsePolicyRouting 表示需要按源选路的策略路由（Linux global 类 = true）。
-	// 仅当平台能力 cap.SourceBasedRouting=true 时才为 true；Windows 降级为 false。
+	// UsePolicyRouting 表示需要按源选路的旧 PBR 方案。
+	// Linux global 类新版主表方案恒为 false；仅历史兼容分支可能为 true。
 	UsePolicyRouting bool
 	// RequestedMode 是原始请求策略（规范化后），即使能力不足降级也保留意图供上层展示。
 	RequestedMode string
-	// DefaultRoute 是主表默认路由；仅 Windows global 降级时非空。
-	// Linux 恒为 nil（默认路由只放在独立 table 101，不碰主表）。
+	// DefaultRoute 是主表默认路由（0.0.0.0/0 指向 TUN）。
+	// Linux global 类（cap.PreferMainTableDefault=true）与 Windows 降级 global 时非空。
 	DefaultRoute *model.Route
-	// TunnelRoutes 是走 TUN 设备的具体网段（tunnel_only/custom/Windows 降级 global）。
+	// DefaultRouteMetric 是 DefaultRoute 的显式 metric；Linux 主表方案固定 MainTableDefaultMetric。
+	// Windows 降级路径保持 0，由 Windows 执行层用自己的 defaultRouteMetric 常量处理（零回退）。
+	DefaultRouteMetric int
+	// CleanableDefault 表示 DefaultRoute 是本项目新加的 TUN 默认路由，可在断开/rescue 时精确清理。
+	// Windows 降级的默认路由是网络命脉，恒为 false，rescue 绝不删除。
+	CleanableDefault bool
+	// TunnelRoutes 是走 TUN 设备的具体网段（tunnel_only/custom/主表降级 global）。
 	// 任何模式下都不含 0.0.0.0/0（默认路由由 DefaultRoute 或 PolicyTableRoutes 承载）。
 	TunnelRoutes []model.Route
-	// ExcludeRoutes 是钉住原物理网卡的具体网段（LAN 例外等），下一跳为物理网关。
+	// ExcludeRoutes 是钉住原物理网卡的具体网段（LAN 例外 + 服务端 /32），下一跳为物理网关。
+	// Linux 主表方案里它排在默认路由之前下发，先钉住控制通道与 LAN 再放默认路由。
 	ExcludeRoutes []model.Route
 	// ExceptionRoutes 是兼容字段：与 ExcludeRoutes 内容一致，保留旧调用方/测试的字段名。
 	ExceptionRoutes []model.Route
@@ -92,9 +104,12 @@ func PlanFullTunnel(full bool, serverRoutes []model.Route, serverIP net.IP, orig
 //
 // 四种策略（ARCHITECTURE_WEBUI §4.3）：
 //   - tunnel_only / custom：TunnelRoutes = 合并后的具体网段；无默认路由；可热应用。
-//   - global / global_exclude_lan：UsePolicyRouting=true（有源选路能力时），
-//     默认路由放隧道表 101，主表不动；SSH 回包源 IP = 物理 IP，永不进隧道。
-//     global_exclude_lan 额外把 LAN 段以物理网关钉在主表。
+//   - global / global_exclude_lan（Linux，cap.PreferMainTableDefault=true）：
+//     DefaultRoute = 0.0.0.0/0 dev TUN + metric 50；ExcludeRoutes = 服务端 /32 + LAN 例外
+//     钉物理网关；TunnelRoutes = 服务端下发网段；UsePolicyRouting=false，可热应用。
+//     下发顺序由执行层保证：rp_filter loose → 服务端/32 与 LAN 例外 → 最后默认路由。
+//   - global / global_exclude_lan（历史 PBR 分支，cap.SourceBasedRouting=true 且非主表方案）：
+//     默认路由放隧道表 101，主表不动；保留兼容旧调用方与崩溃残留清理。
 //
 // 能力降级：cap.SourceBasedRouting=false（Windows）时 global 类降级为主表默认路由
 // + 具体例外，NeedReconnect=true 并在 Reason 中标注 SSH 回包无法完全保护。
@@ -102,10 +117,10 @@ func PlanFullTunnel(full bool, serverRoutes []model.Route, serverIP net.IP, orig
 // 红线保证：mode 非 global 类时，返回的计划任何字段都不含 0.0.0.0/0
 // （PlanHasDefaultV4 返回 false），非法/未知 mode 一律安全降级为 tunnel_only。
 //
-// 注意：serverIP 未在本函数参数中，服务端 /32 钉住与 "from physIP table 100"
-// 规则由执行层（T02）结合连接快照补齐；本函数只产出可安全下发的路由集合。
+// serverIP 作为显式参数传入：Linux 主表方案必须把它作为 /32 例外钉在物理网关上，
+// 否则默认路由一旦生效，CSTP 控制通道会被劫持导致掉线。Windows 降级分支不使用它（零回退）。
 func BuildPlan(mode string, serverRoutes, userRoutes []model.Route,
-	lanExcludes []string, tunIP, physIP, physGW net.IP, cap PlatformCapability) RoutePlan {
+	lanExcludes []string, tunIP, physIP, physGW, serverIP net.IP, cap PlatformCapability) RoutePlan {
 	requested := strings.ToLower(strings.TrimSpace(mode))
 	if requested == "" {
 		requested = ModeTunnelOnly
@@ -145,6 +160,29 @@ func BuildPlan(mode string, serverRoutes, userRoutes []model.Route,
 	}
 
 	// ===== global / global_exclude_lan =====
+	// Linux 新版主表默认路由方案（用户在真机手工验证的稳定组合）：
+	// 服务端 /32 + LAN 例外走物理网关，最后才放 TUN 默认路由（metric 50）。
+	// 完全替换旧 PBR：不再下发 ip rule / table 100/101。
+	if cap.PreferMainTableDefault {
+		plan.DefaultRoute = defaultRouteV4Ptr()
+		plan.DefaultRouteMetric = MainTableDefaultMetric
+		plan.CleanableDefault = true // 本项目新建，断开/rescue 可精确清理
+		plan.TunnelRoutes = merged
+		// 服务端 /32 必须排在最前：执行层按切片顺序下发，保证控制通道先于默认路由钉住。
+		excludes := make([]model.Route, 0, len(lanExcludes)+1)
+		if pin := buildServerPinRoute(serverIP, physGW); pin != nil {
+			excludes = append(excludes, *pin)
+		}
+		excludes = append(excludes, buildLANExcludeRoutes(lanExcludes, physGW)...)
+		plan.ExcludeRoutes = excludes
+		plan.ExceptionRoutes = append([]model.Route(nil), excludes...)
+		plan.Reason = fmt.Sprintf("%s：主表默认路由 dev TUN metric=%d + 服务端/32 与 LAN 例外钉物理网关；"+
+			"SSH/CSTP 回包靠最长前缀例外与 rp_filter loose 保护，可热切换", effective, MainTableDefaultMetric)
+		return plan
+	}
+
+	// 历史 PBR 兼容分支（cap.SourceBasedRouting=true 但未启用主表方案）：
+	// 默认路由只放独立隧道表，主表默认路由保持不动 → SSH 回包不受影响。
 	if cap.SourceBasedRouting {
 		plan.UsePolicyRouting = true
 		// 默认路由只放独立隧道表，主表默认路由保持不动 → SSH 回包不受影响。
@@ -227,6 +265,20 @@ func canonicalRoute(r model.Route) (key string, ok bool, canonical model.Route) 
 		return "", false, model.Route{}
 	}
 	return key, true, r
+}
+
+// buildServerPinRoute 生成「服务端 IPv4 /32 钉物理网关」例外路由。
+// 这是主表默认路由方案里保护 CSTP 控制通道的关键：默认路由生效后，去服务端的流量
+// 必须仍走物理网卡，否则 TLS/UDP 控制通道被劫持进 TUN，会话立刻中断。
+// 服务端 IP 缺失/非法/ unspecified 时返回 nil（由执行层告警，不伪造 /32 误伤流量）。
+func buildServerPinRoute(serverIP, physGW net.IP) *model.Route {
+	if serverIP == nil || serverIP.To4() == nil || serverIP.IsUnspecified() {
+		return nil
+	}
+	return &model.Route{
+		Dest: net.IPNet{IP: serverIP.To4(), Mask: net.CIDRMask(32, 32)},
+		Via:  physGW,
+	}
 }
 
 // buildLANExcludeRoutes 把 LAN 例外 CIDR 列表转成物理网关钉住路由。

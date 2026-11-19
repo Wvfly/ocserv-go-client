@@ -29,7 +29,7 @@ func openLogWriter(path string) (*os.File, error) {
 
 // Spawn 以 self re-exec 方式启动常驻子进程：
 //   - 凭据经 os.Pipe 的 fd 3 传递（ExtraFiles），argv/环境均无明文；
-//   - Setsid+Setpgid 脱离控制终端，父进程写 PID 后立即返回；
+//   - 仅 Setsid 脱离控制终端（不可同时 Setpgid，否则 EPERM），父进程写 PID 后立即返回；
 //   - stdout/stderr 重定向到 --log-file（默认 state 目录 govpn.log）。
 func Spawn(cfg *config.Config, creds Credentials) (int, error) {
 	if cfg == nil {
@@ -64,7 +64,13 @@ func Spawn(cfg *config.Config, creds Credentials) (int, error) {
 	args := ChildArgs(os.Args[1:], ChildFDFlagValue)
 	cmd := newExecCommand(exe, args...)
 	cmd.ExtraFiles = []*os.File{r} // 子进程 fd 3 = r
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setpgid: true}
+	// 只设 Setsid，不能同时设 Setpgid：
+	// Go 的 forkExec 先调用 setsid()，子进程随即成为新 session 的 session leader
+	// （同时也是进程组 leader，PGID==PID）；随后对 session leader 调用 setpgid(0,0)
+	// 会返回 EPERM，导致 os/exec 报 "fork/exec <exe>: operation not permitted"，
+	// 用户真机以 -D 后台启动时正是因此失败。setsid() 本身已让子进程脱离控制终端、
+	// 成为新 session 与进程组 leader，无需再 setpgid。
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.Stdin = nil
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile

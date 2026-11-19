@@ -209,6 +209,47 @@ func (p *linuxPlatform) resolveRouteContext(pol policyOps) (RouteContext, error)
 	return ctx, nil
 }
 
+// discoverPhysicalLinkIndex 从主表默认路由解析物理出接口 ifindex，供 LAN 例外路由设置 LinkIndex。
+//
+// 背景（真机 bug d65850c）：global_exclude_lan 下 10.0.0.0/8 等例外网段必须经「物理网卡 +
+// 物理网关」出去；旧代码只设 Gw 未设 LinkIndex，多网卡环境内核无法确定出接口，RouteAdd
+// 直接返回 "no such device"。物理默认路由对象本身携带 r.LinkIndex，这里复用已注入的
+// linkOperator.RouteList 读取，不扩展 policyOps 接口契约（所有 fake 实现零改动）。
+//
+// 过滤条件与 netlinkPolicyOps.DiscoverContext 完全一致：table 0/254、Dst 0.0.0.0/0、Gw!=nil。
+// wantGW 非空时优先返回网关一致的默认路由；无精确匹配但有合法候选时退回第一条并告警。
+// 解析失败返回 0 且仅告警：调用方回退为不设 LinkIndex（单网卡内核可自动按 Gw 选路），
+// 绝不猜测 index——设错出接口会把 LAN 例外钉到错误网卡，直接断网，比现状更糟。
+func (p *linuxPlatform) discoverPhysicalLinkIndex(ops linkOperator, wantGW net.IP) int {
+	routes, err := ops.RouteList(nil, netlink.FAMILY_V4)
+	if err != nil {
+		logger.WithStage(logger.StageTUN).Warnf("解析物理出接口失败，LAN 例外路由将不指定出接口: %v", err)
+		return 0
+	}
+	first := 0
+	for _, r := range routes {
+		if r.Table != 0 && r.Table != 254 { // 0=unspecified, 254=main
+			continue
+		}
+		if r.Dst == nil || r.Dst.String() != "0.0.0.0/0" || r.Gw == nil || r.LinkIndex <= 0 {
+			continue
+		}
+		if first == 0 {
+			first = r.LinkIndex
+		}
+		if wantGW == nil || wantGW.To4() == nil || r.Gw.Equal(wantGW) {
+			return r.LinkIndex
+		}
+	}
+	if first != 0 {
+		logger.WithStage(logger.StageTUN).Warnf(
+			"物理默认网关 %v 未与主表默认路由匹配，回退使用出接口 index=%d", wantGW, first)
+		return first
+	}
+	logger.WithStage(logger.StageTUN).Warnf("未找到带物理出接口的 IPv4 默认路由，LAN 例外路由将不指定出接口")
+	return 0
+}
+
 // buildPlanResources 按“先加”语义创建新计划的全部资源，并返回逆序 undo 栈。
 // 任一步失败时返回已积累的 undo，由 ApplyPlan 统一回滚。
 func (p *linuxPlatform) buildPlanResources(plan *RoutePlan) (*routeExecutionState, []routeUndo, error) {
@@ -272,9 +313,22 @@ func (p *linuxPlatform) buildPlanResources(plan *RoutePlan) (*routeExecutionStat
 	}
 
 	// 5) 主表具体例外（LAN 钉住 / SSH 来源），下一跳为物理网关。
+	//    真机修复：多网卡环境必须显式带物理出接口 LinkIndex，否则内核报 "no such device"。
+	//    解析失败时 physIndex=0（回退旧行为 + 告警），不臆造 index 以免把 LAN 钉错网卡。
+	physIndex := 0
+	if len(plan.ExcludeRoutes) > 0 {
+		var wantGW net.IP
+		for _, r := range plan.ExcludeRoutes {
+			if r.Via != nil && r.Via.To4() != nil {
+				wantGW = r.Via
+				break
+			}
+		}
+		physIndex = p.discoverPhysicalLinkIndex(ops, wantGW)
+	}
 	for _, r := range plan.ExcludeRoutes {
 		dst := r.Dest
-		rt := &netlink.Route{Dst: &dst}
+		rt := &netlink.Route{LinkIndex: physIndex, Dst: &dst}
 		if r.Via != nil && r.Via.To4() != nil {
 			rt.Gw = r.Via
 		}

@@ -7,11 +7,14 @@ package policy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
 	"sync"
 
+	"github.com/govpn/ocserv-go-client/diagnostics"
+	"github.com/govpn/ocserv-go-client/logger"
 	"github.com/govpn/ocserv-go-client/model"
 	"github.com/govpn/ocserv-go-client/platform"
 )
@@ -176,9 +179,27 @@ func (m *PolicyManager) applyLocked(ctx context.Context, p Policy) ApplyResult {
 		return ApplyResult{Status: StatusDirty, Message: m.message, NeedReconnect: true}
 	}
 
-	if err := m.exec.ApplyPlan(&plan); err != nil {
-		return m.failLocked(fmt.Sprintf("应用策略失败: %v", err))
+	// 策略切换前后落盘诊断快照（核心价值：进程崩溃后仍能从磁盘读到此刻现场）。
+	// 快照失败只告警，绝不影响 ApplyPlan 主流程；exec 未实现 NetworkDiagnostics
+	// 时只写计划摘要，不采集系统状态（旧 mock / Windows 降级均零回退）。
+	recordSnapshot := func(phase, outcome string) {
+		rec := diagnostics.NewRecord(phase, string(next.Mode), outcome)
+		rec.Snapshot = platform.PlanSnapshotFromPlan(&plan,
+			m.base.TunnelIP, m.base.PhysIP, m.base.PhysGW, m.base.ServerIP)
+		if collector, ok := platform.AsNetworkDiagnostics(m.exec); ok {
+			rec.System = collector.CollectNetworkState()
+		}
+		if err := diagnostics.NewRecorder().Append(rec); err != nil && !errors.Is(err, diagnostics.ErrDisabled) {
+			logger.WithStage(logger.StagePlatform).Warnf("诊断快照写入失败（不影响策略）: %v", err)
+		}
 	}
+	recordSnapshot(diagnostics.PhaseBefore, "")
+	applyErr := m.exec.ApplyPlan(&plan)
+	if applyErr != nil {
+		recordSnapshot(diagnostics.PhaseAfter, "failed:"+applyErr.Error())
+		return m.failLocked(fmt.Sprintf("应用策略失败: %v", applyErr))
+	}
+	recordSnapshot(diagnostics.PhaseAfter, "ok")
 
 	m.current = next
 	m.status = StatusApplied

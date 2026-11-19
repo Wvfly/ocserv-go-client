@@ -22,12 +22,14 @@ import (
 	"github.com/govpn/ocserv-go-client/config"
 	"github.com/govpn/ocserv-go-client/cstp"
 	"github.com/govpn/ocserv-go-client/daemon"
+	"github.com/govpn/ocserv-go-client/diagnostics"
 	"github.com/govpn/ocserv-go-client/disconnectsignal"
 	"github.com/govpn/ocserv-go-client/dtls"
 	"github.com/govpn/ocserv-go-client/logger"
 	"github.com/govpn/ocserv-go-client/model"
 	"github.com/govpn/ocserv-go-client/platform"
 	"github.com/govpn/ocserv-go-client/policy"
+	"github.com/govpn/ocserv-go-client/processalive"
 	"github.com/govpn/ocserv-go-client/state"
 	"github.com/govpn/ocserv-go-client/tlsutil"
 	"github.com/govpn/ocserv-go-client/tunnel"
@@ -383,6 +385,47 @@ func (s *Session) startDisconnectMonitor() (stop func(), err error) {
 	return stop, nil
 }
 
+// 启动残留清理的可注入点：单测用 fake 覆盖平台能力/PID 判定/快照读取，
+// 生产实现分别对应 platform 类型断言、processalive 与 diagnostics 读盘。
+var (
+	startupCleaner      = func(pf platform.Platform) (platform.ResidualCleaner, bool) { return platform.AsResidualCleaner(pf) }
+	startupProcessCheck = processalive.Check
+	startupReadSnapshot = diagnostics.ReadLastRecord
+)
+
+// cleanResidualOnStartup 检测上次连接的异常退出残留并精确清理。
+// 触发条件必须同时满足：平台实现 ResidualCleaner + state 文件存在 + PID 判定为 Gone。
+// 进程存活 / EPERM / 判定失败一律跳过，绝不误删正在使用的连接资源。
+// 本方法永不返回错误：清理失败只告警，不阻断本次新连接。
+func (s *Session) cleanResidualOnStartup() {
+	cleaner, ok := startupCleaner(s.pf)
+	if !ok {
+		return
+	}
+	st, err := state.Load()
+	if err != nil || st == nil || st.PID <= 0 {
+		return
+	}
+	aliveState, err := startupProcessCheck(st.PID)
+	if err != nil || processalive.IsAlive(aliveState) {
+		return
+	}
+	snap := &diagnostics.PlanSnapshot{}
+	if rec, readErr := startupReadSnapshot(diagnostics.DefaultPath()); readErr == nil && rec.Snapshot != nil {
+		snap = rec.Snapshot
+	}
+	report := cleaner.CleanResidual(snap)
+	if clearErr := state.Clear(); clearErr != nil {
+		logger.WithStage(logger.StageSession).Warnf("清除残留状态文件失败: %v", clearErr)
+	}
+	logger.WithStage(logger.StageSession).Warnf(
+		"检测到上次连接进程 PID %d 已退出，已自动清理残留网络配置（清理 %d 项，告警 %d 条）",
+		st.PID, len(report.Removed), len(report.Warnings))
+	for _, warning := range report.Warnings {
+		logger.WithStage(logger.StageSession).Warnf("残留清理: %s", warning)
+	}
+}
+
 // Connect 执行完整连接流程并阻塞至断开。任何失败路径都经 defer Close 兜底清理。
 func (s *Session) Connect(ctx context.Context) error {
 	defer func() {
@@ -410,6 +453,10 @@ func (s *Session) Connect(ctx context.Context) error {
 		return fmt.Errorf("session: 权限预检失败: %w", err)
 	}
 	logger.WithStage(logger.StageSession).Infof("平台 %s 权限检查通过", s.pf.Name())
+
+	// 1.5) 启动自愈：上次异常退出（state 残留 + PID 不存在）时，先精确清理残留网络资源，
+	// 再配置新 TUN/路由。定位在权限检查后、任何系统改动前；失败只告警不阻断新连接。
+	s.cleanResidualOnStartup()
 
 	// 2) 指纹 profile 与 TLS 配置。
 	profile, err := tlsutil.ResolveProfile(s.cfg.Fingerprint)

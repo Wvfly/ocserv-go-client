@@ -56,6 +56,7 @@ func init() {
 	rootCmd.AddCommand(connectCmd)
 	rootCmd.AddCommand(disconnectCmd)
 	rootCmd.AddCommand(statusCmd)
+	rootCmd.AddCommand(rescueCmd)
 	rootCmd.AddCommand(serviceCmd)
 }
 

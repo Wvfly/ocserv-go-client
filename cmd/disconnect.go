@@ -9,14 +9,20 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/govpn/ocserv-go-client/config"
+	"github.com/govpn/ocserv-go-client/diagnostics"
 	"github.com/govpn/ocserv-go-client/disconnectsignal"
 	"github.com/govpn/ocserv-go-client/logger"
+	"github.com/govpn/ocserv-go-client/platform"
+	"github.com/govpn/ocserv-go-client/processalive"
 	"github.com/govpn/ocserv-go-client/state"
 )
 
 // sendDisconnect 可注入，便于单测替换 fake。
 // Unix 实际发 SIGTERM，Windows 实际走命名管道，差异全部封装在 disconnectsignal 内。
 var sendDisconnect = disconnectsignal.Send
+
+// cleanupAfterDeadProcess 可注入，便于单测断言"进程已死 → 转为清理"路径确实执行。
+var cleanupAfterDeadProcess = cleanResidualAfterDeadProcess
 
 // disconnectCmd 是 disconnect 子命令。
 var disconnectCmd = &cobra.Command{
@@ -38,6 +44,14 @@ func runDisconnect(cmd *cobra.Command, args []string) error {
 
 	// 通知连接进程走既有 cancel → Close → Restore 清理链路；绝不自行强杀。
 	if err := sendDisconnect(st.PID); err != nil {
+		// 真机事故修复：SIGTERM 发给已退出进程返回 "os: process already finished"。
+		// 这**不是**断开失败，而是"进程早死了、残留还在"的信号：转为清理残留 + 清 state，
+		// 正常返回 0，避免用户卡在既连不上又断不开的死循环。
+		if processalive.LooksLikeDeadProcess(err) {
+			cleanupAfterDeadProcess(st)
+			fmt.Println("连接进程已退出，已清理残留网络配置（如仍有异常，可执行 govpn rescue 复核）")
+			return nil
+		}
 		return fmt.Errorf("disconnect: %w（%s）", err, disconnectsignal.Advice())
 	}
 	logger.WithStage(logger.StageCmd).Infof("已向连接进程 %d 发送断开请求，等待清理", st.PID)
@@ -60,5 +74,26 @@ func runDisconnect(cmd *cobra.Command, args []string) error {
 					config.DisconnectTimeout, st.PID)
 			}
 		}
+	}
+}
+
+// cleanResidualAfterDeadProcess 在连接进程已死时执行兜底清理：
+// 平台残留清理（精确匹配快照）+ 清除 state 文件。任何一步失败只告警，保证 state 必被清理。
+func cleanResidualAfterDeadProcess(st *state.ConnState) {
+	if cleaner, ok := platform.AsResidualCleaner(platform.New()); ok {
+		snap := &diagnostics.PlanSnapshot{}
+		if rec, err := diagnostics.ReadLastRecord(diagnostics.DefaultPath()); err == nil && rec.Snapshot != nil {
+			snap = rec.Snapshot
+		}
+		report := cleaner.CleanResidual(snap)
+		for _, line := range report.Removed {
+			logger.WithStage(logger.StageCmd).Infof("残留清理: %s", line)
+		}
+		for _, line := range report.Warnings {
+			logger.WithStage(logger.StageCmd).Warnf("残留清理: %s", line)
+		}
+	}
+	if err := state.Clear(); err != nil {
+		logger.WithStage(logger.StageCmd).Warnf("清除残留状态文件失败: %v", err)
 	}
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/songgao/water"
 	"github.com/vishvananda/netlink"
 
+	"github.com/govpn/ocserv-go-client/diagnostics"
 	"github.com/govpn/ocserv-go-client/logger"
 	"github.com/govpn/ocserv-go-client/model"
 )
@@ -51,6 +52,8 @@ type linuxPlatform struct {
 	routeCtx RouteContext
 	// policyOps 是 rule 操作与上下文发现的注入点，默认 netlinkPolicyOps{}。
 	policyOps policyOps
+	// diagRunner 是诊断只读命令（ip rule show 等）的执行器注入点，nil 时用 diagnostics.DefaultRunner。
+	diagRunner diagnostics.Runner
 	// routeState 是当前已落地的策略路由资源，orphaned 是清理失败保留的旧资源。
 	routeState *routeExecutionState
 	orphaned   []*routeExecutionState

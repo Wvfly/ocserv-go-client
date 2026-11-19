@@ -119,6 +119,9 @@ type routeExecutionState struct {
 	rules  []*netlink.Rule
 	routes []*netlink.Route
 	ctx    RouteContext // 本次计划解析出的上下文，供切换后孤儿自检精确识别本项目的 /32 源
+	// defaultRouteLanded 标记本次计划是否确实确保了 TUN 默认路由落地（含认领/修正）。
+	// 仅用于成功日志与诊断可观测性；真正的安全闸是 addTunnelDefaultRouteWithUndo 的成功返回。
+	defaultRouteLanded bool
 }
 
 // routeUndo 是单步操作的撤销记录；区分 rule 与 route 两类资源。
@@ -361,38 +364,38 @@ func (p *linuxPlatform) discoverPhysicalLinkIndex(ops linkOperator, wantGW net.I
 	return 0
 }
 
-// addTunnelDefaultRouteWithUndo 添加一条已由 buildMainTableOps 构造好的 TUN 默认路由并压入 undo。
+// addTunnelDefaultRouteWithUndo 确保主表存在 0.0.0.0/0 dev <当前TUN> metric <metric> 的 on-link 默认路由。
 //
-// netlink.Route.Priority（RTA_PRIORITY）即 metric，buildMainTableOps 已显式设置，此处不再改写。
-// EEXIST 只在现存路由与本次 TUN 出接口精确匹配时认领（上次崩溃残留），
-// 纳入 state/undo 供 ClearPlan 清理；不匹配时跳过且不认领，绝不碰用户物理默认路由。
+// 语义收紧（真机 5e13826 断网根因修复）：本函数返回 nil **必须**意味着正确的 TUN 默认路由
+// 确实存在于系统主表中。任何无法确认落地的情况都返回显式错误，让上层 ApplyPlan 回滚并把
+// 策略标记为 failed + 告警，绝不能像旧实现那样 EEXIST 不匹配就静默 return nil——那是用户
+// 看到 applied/ok 却 100% 丢包的直接原因。
+//
+// 处理链：
+//   - RouteAdd 成功 → 登记 state/undo，返回 nil；
+//   - RouteAdd 非 EEXIST 失败 → 返回错误；
+//   - RouteAdd EEXIST → 只读列举系统路由对账：
+//     · 已有完全正确项（isProjectTunnelDefault && Priority==metric）→ 认领进 state/undo；
+//     · 存在指向当前 TUN 但 metric 错误的 on-link /0 → 先删后加修正为正确形态；
+//     · 只有带网关的用户物理默认路由 → 复核后仍无法确保则显式失败（绝不静默假装成功）；
+//     全程只碰「无网关 + LinkIndex==当前 TUN」的路由，用户物理默认路由永不修改/删除。
+//
+// netlink.Route.Priority（RTA_PRIORITY）即 metric，buildMainTableOps 已显式设置，此处不改写。
 func (p *linuxPlatform) addTunnelDefaultRouteWithUndo(ops linkOperator, route *netlink.Route,
 	state *routeExecutionState, undo *[]routeUndo) error {
-	tunIndex := route.LinkIndex
-	if err := ops.RouteAdd(route); err != nil {
-		if !errors.Is(err, syscall.EEXIST) {
-			return fmt.Errorf("添加主表默认路由 %s dev tun metric=%d 失败: %w",
-				routeDst(route), route.Priority, err)
-		}
-		routes, listErr := ops.RouteList(nil, netlink.FAMILY_V4)
-		if listErr == nil {
-			for i := range routes {
-				if isProjectTunnelDefault(&routes[i], tunIndex) {
-					logger.WithStage(logger.StageTUN).Warnf(
-						"默认路由 %s dev tun(index=%d) 已存在且精确匹配本项目，纳入状态管理", routeDst(route), tunIndex)
-					state.routes = append(state.routes, route)
-					*undo = append(*undo, routeUndo{link: ops, route: route})
-					return nil
-				}
-			}
-		}
-		logger.WithStage(logger.StageTUN).Warnf(
-			"默认路由 %s 已存在但不匹配本项目 TUN 出接口，跳过且不认领（避免误删用户默认路由）", routeDst(route))
-		return nil
-	}
+	// 对账主体在 route_main_table.go 的 ensureTunnelDefaultRoute（无 build tag），
+	// 使整条 EEXIST 处理链可在任意 GOOS 上真实单测；此处只做 state/undo 适配。
+	return ensureTunnelDefaultRoute(ops, route, route.LinkIndex, route.Priority, netlink.FAMILY_V4,
+		func(r *netlink.Route) { registerTunnelDefault(ops, r, state, undo) })
+}
+
+// registerTunnelDefault 把一条已确认正确的 TUN 默认路由登记进 state/undo，供 ClearPlan 逆序删除。
+// 同时置位 defaultRouteLanded，供 ApplyPlan 成功日志如实反映默认路由是否落地。
+func registerTunnelDefault(ops linkOperator, route *netlink.Route,
+	state *routeExecutionState, undo *[]routeUndo) {
 	state.routes = append(state.routes, route)
+	state.defaultRouteLanded = true
 	*undo = append(*undo, routeUndo{link: ops, route: route})
-	return nil
 }
 
 // planNeedsLooseRpFilter 判断本次计划是否需要先把 rp_filter 切到 loose。
@@ -692,12 +695,21 @@ func (p *linuxPlatform) auditResidual(state *routeExecutionState) {
 	// 3) 主表残留的 TUN 默认路由：只认 isProjectTunnelDefault 四重硬闸
 	//    （main 表 + 0.0.0.0/0 + 无网关 + LinkIndex==当前 TUN）。
 	//    用户原有物理默认路由带网关且出口不同，绝不会被误删。
-	//    历史 rule / table 100/101 残留仍由上面两步按精确身份键清理。
+	//
+	// 【真机 5e13826 断网根因修复】旧代码在此用 knownRoutes[routeIdentity(r)] 判已认领，
+	// 但 state 里刚登记的路由 Table=0（buildMainTableOps 未设表号），而 RouteList 读回的
+	// 主表路由 Table=254（RT_TABLE_MAIN），routeIdentity 的 table 段不一致，导致本次刚加的
+	// 正确默认路由被误判为孤儿并当场删除——服务端 /32、LAN 例外、隧道网段都不在主表自检
+	// 范围内（第 2 步只扫 table 100/101），所以唯独默认路由消失，完美吻合用户现场。
+	// 改为语义判据 isKnownTunnelDefault：同为当前 TUN 的 on-link /0 即视为已认领，
+	// 彻底消除 Table 0/254 归一化差异造成的误删。
 	if link, linkErr := ops.LinkByName(p.devName); linkErr == nil {
 		tunIndex := link.Attrs().Index
+		knownDefaults := collectKnownTunnelDefaults(
+			append([]*routeExecutionState{state}, p.orphaned...), tunIndex)
 		for i := range routes {
 			r := &routes[i]
-			if !isProjectTunnelDefault(r, tunIndex) || knownRoutes[routeIdentity(r)] {
+			if !isProjectTunnelDefault(r, tunIndex) || isKnownTunnelDefault(knownDefaults, r, tunIndex) {
 				continue
 			}
 			if err := ops.RouteDel(r); err != nil && !errors.Is(err, syscall.ENOENT) {
@@ -707,6 +719,25 @@ func (p *linuxPlatform) auditResidual(state *routeExecutionState) {
 			logger.WithStage(logger.StageTUN).Warnf("自检发现并清理本项目残留的 TUN 默认路由（metric=%d）", r.Priority)
 		}
 	}
+}
+
+// collectKnownTunnelDefaults 从本次 state 与暂存的 orphaned 中收集所有已被认领的
+// TUN 默认路由（语义为当前 TUN 的 on-link /0，Table 0/254 均可），供 auditResidual
+// 第 3 步用 isKnownTunnelDefault 做语义匹配，避免 Table 归一化差异导致误删。
+func collectKnownTunnelDefaults(states []*routeExecutionState, tunIndex int) []*netlink.Route {
+	var known []*netlink.Route
+	for _, st := range states {
+		if st == nil {
+			continue
+		}
+		for _, r := range st.routes {
+			if isProjectTunnelDefault(r, tunIndex) {
+				cp := *r
+				known = append(known, &cp)
+			}
+		}
+	}
+	return known
 }
 
 // ApplyPlan 原子应用路由计划：先加新资源，成功后删除旧计划；失败逆序回滚新资源。
@@ -750,8 +781,9 @@ func (p *linuxPlatform) ApplyPlan(plan *RoutePlan) error {
 			logger.WithStage(logger.StageTUN).Warnf("旧策略路由清理失败，保留并存待下次清理: %v", err)
 		}
 	}
-	logger.WithStage(logger.StageTUN).Infof("策略路由已应用 mode=%q sourceBased=%t rules=%d routes=%d",
-		plan.RequestedMode, plan.UsePolicyRouting, len(state.rules), len(state.routes))
+	logger.WithStage(logger.StageTUN).Infof(
+		"策略路由已应用 mode=%q sourceBased=%t rules=%d routes=%d defaultRouteLanded=%t",
+		plan.RequestedMode, plan.UsePolicyRouting, len(state.rules), len(state.routes), state.defaultRouteLanded)
 
 	// rp_filter 已在路由写入前处理完毕，此处不重复调用（避免顺序颠倒）。
 	// 切换完成自检：只读列举并精确清理可能从上次崩溃/EEXIST 漏登记遗留的孤儿资源。

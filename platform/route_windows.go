@@ -114,6 +114,107 @@ func (p *windowsPlatform) addPlanRouteIdempotentWithMetric(dest net.IPNet, iface
 	return nil
 }
 
+// readSystemRouteEntries 只读查询系统 IPv4 路由表条目（netsh interface ipv4 show route）。
+// 复用 netshRunnerOrDefault 注入点以便离线单测；查询失败或空表返回 nil，
+// 调用方据此降级为原有幂等语义（零回退、绝不误删）。本函数只做 show 查询，绝不 add/delete。
+func (p *windowsPlatform) readSystemRouteEntries() []netshRouteEntry {
+	out, err := p.netshRunnerOrDefault()("interface", "ipv4", "show", "route")
+	if err != nil {
+		return nil
+	}
+	return parseNetshRouteEntries(decodeConsoleOutput(out))
+}
+
+// addLANExcludeRouteReconciled 添加一条 LAN 例外路由，并对 netsh「对象已存在」做精确核对：
+//   - 系统里已有完全相同的 CIDR（含用户手工添加）→ 幂等跳过，不删不压 undo；
+//   - 无精确 CIDR 但存在「更宽掩码 + 同网关 + 覆盖期望网段」的可疑残留 → 先删残留再重试 add；
+//   - 只读查询不可用 / 无匹配残留 / 删除失败 / 重试后仍无法确认 → 只告警并跳过，不强行 add、
+//     不破坏用户网络，也不让整个 ApplyPlan 失败（以 partial 如实表达）；
+//   - 非「对象已存在」的真失败仍按原语义返回错误，由调用方 fail 全量回滚。
+//
+// 删除一律复用 buildRouteArgs("delete", 原始 CIDR, 本次接口, 本次网关)：netsh 只删
+// prefix/interface/nexthop 完全匹配的项，与 findStaleWiderLANRoutes 的严格判据共同
+// 构成「绝不误删用户合法路由」双保险。服务端/SSH/网关 /32 与默认路由均不走此函数。
+func (p *windowsPlatform) addLANExcludeRouteReconciled(dest net.IPNet, iface, via string,
+	added *[]routeSpec, undo *[]func() error) error {
+	args := buildRouteArgs("add", dest.String(), iface, via)
+	if args == nil {
+		return fmt.Errorf("%w: 构造策略路由命令失败（dest=%s iface=%q）", ErrTunnelSetup, dest.String(), iface)
+	}
+	rs := routeSpec{Dest: dest, Via: net.ParseIP(via), OnInterface: iface}
+	out, err := p.netshRunnerOrDefault()(args...)
+	if err == nil {
+		*added = append(*added, rs)
+		*undo = append(*undo, func() error { return p.deleteRouteSpec(rs) })
+		return nil
+	}
+	if !isAlreadyExistsNetshOutput(out) {
+		return fmt.Errorf("%w: netsh %s 失败: %v, output=%s", ErrTunnelSetup,
+			strings.Join(args, " "), err, decodeConsoleOutput(out))
+	}
+
+	// === “对象已存在”：不再无条件跳过，先只读核对系统路由表 ===
+	entries := p.readSystemRouteEntries()
+	if len(entries) == 0 {
+		// 查询失败或空表无法可靠判断，降级为原幂等语义（既有测试与干净系统零回退）。
+		logger.WithStage(logger.StageTUN).Infof("路由 %s 已存在（只读核对不可用，按幂等成功处理）", dest.String())
+		*added = append(*added, rs)
+		return nil
+	}
+	if hasExactRouteCIDR(entries, dest.String()) {
+		// 精确 CIDR 已存在（可能是用户手工添加），幂等成功：不删、不压 undo。
+		*added = append(*added, rs)
+		return nil
+	}
+
+	stale := findStaleWiderLANRoutes(entries, dest, via)
+	if len(stale) == 0 {
+		// 掩码冲突但找不到可确认归属的残留：保守跳过，绝不强行 add 或删除他人路由。
+		p.recordWarnfAndLog("路由 %s 报“对象已存在”但系统无精确 CIDR、也无同接口同网关的更宽残留；"+
+			"为避免误删用户路由已跳过该例外（可手工核对 netsh interface ipv4 show route）", dest.String())
+		return nil
+	}
+	for _, s := range stale {
+		delArgs := buildRouteArgs("delete", s.RawCIDR, iface, via)
+		if delArgs == nil {
+			continue
+		}
+		if delErr := p.runNetsh(p.netshRunnerOrDefault(), delArgs...); delErr != nil {
+			p.recordWarnfAndLog("清理掩码残留路由 %s 失败（接口 %s 网关 %s），为避免误伤已跳过例外路由 %s: %v",
+				s.RawCIDR, iface, via, dest.String(), delErr)
+			return nil
+		}
+		logger.WithStage(logger.StageTUN).Infof("已清理掩码残留路由 %s（接口 %s 网关 %s），准备落地精确 CIDR %s",
+			s.RawCIDR, iface, via, dest.String())
+	}
+
+	// 删除残留后重试 add 期望 CIDR。
+	out2, err2 := p.netshRunnerOrDefault()(args...)
+	if err2 != nil {
+		if isAlreadyExistsNetshOutput(out2) {
+			entries2 := p.readSystemRouteEntries()
+			if len(entries2) > 0 && hasExactRouteCIDR(entries2, dest.String()) {
+				*added = append(*added, rs)
+				return nil
+			}
+			p.recordWarnfAndLog("清理残留后重试添加 %s 仍报“对象已存在”且无法确认精确 CIDR，已跳过: %s",
+				dest.String(), decodeConsoleOutput(out2))
+			return nil
+		}
+		return fmt.Errorf("%w: netsh %s 失败: %v, output=%s", ErrTunnelSetup,
+			strings.Join(args, " "), err2, decodeConsoleOutput(out2))
+	}
+	*added = append(*added, rs)
+	*undo = append(*undo, func() error { return p.deleteRouteSpec(rs) })
+	return nil
+}
+
+// recordWarnfAndLog 同时写入策略降级警告（供页面 partial 展示）与日志，避免两处遗漏。
+func (p *windowsPlatform) recordWarnfAndLog(format string, args ...any) {
+	p.recordWarning("%s", fmt.Sprintf(format, args...))
+	logger.WithStage(logger.StageTUN).Warnf(format, args...)
+}
+
 // rollbackPlanRoutes 逆序撤销新计划，单项失败仅告警并继续。
 func (p *windowsPlatform) rollbackPlanRoutes(undo []func() error) {
 	for i := len(undo) - 1; i >= 0; i-- {
@@ -254,8 +355,10 @@ func (p *windowsPlatform) ApplyPlan(plan *RoutePlan) error {
 		if via != "" && iface != "" {
 			targetIface = iface
 		}
-		// 幂等容错：例外路由已存在（多轮切换残留）视为成功；真失败仍 return fail 全量回滚。
-		if err := p.addPlanRouteIdempotent(r.Dest, targetIface, via, &added, &undo); err != nil {
+		// 例外路由：add 报“对象已存在”时先只读核对精确 CIDR——精确存在才幂等跳过，
+		// 否则仅清理「更宽掩码 + 同网关」的残留后重试（真机 192.168.0.0/8 残留 bug）。
+		// 无法确认归属时只告警跳过、绝不误删；非“对象已存在”的真失败仍全量回滚。
+		if err := p.addLANExcludeRouteReconciled(r.Dest, targetIface, via, &added, &undo); err != nil {
 			return fail(fmt.Errorf("添加例外路由 %s 失败: %w", r.Dest.String(), err))
 		}
 	}

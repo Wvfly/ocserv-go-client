@@ -57,10 +57,22 @@ type linuxPlatform struct {
 	// routeState 是当前已落地的策略路由资源，orphaned 是清理失败保留的旧资源。
 	routeState *routeExecutionState
 	orphaned   []*routeExecutionState
+
+	// ---- rp_filter（PBR 非对称流）可注入点 ----
+	// rpFilterMgr 为 nil 时走 noop（单测直接构造 &linuxPlatform{} 绝不触碰测试机 sysctl）；
+	// 生产由 newPlatform 注入真实 procfs 实现。
+	rpFilterMgr RpFilterManager
+	// linkByIndex 由 index 解析网卡名（只读）；nil 时回退 netlink.LinkByIndex。
+	linkByIndex func(int) (netlink.Link, error)
 }
 
 // newPlatform 由 platform.go 的 New() 经 build tag 调用。
-func newPlatform() Platform { return &linuxPlatform{ops: netlinkOps{}} }
+func newPlatform() Platform {
+	return &linuxPlatform{
+		ops:         netlinkOps{},
+		rpFilterMgr: newSysctlRpFilterManager(defaultSysctlReader, defaultSysctlWriter),
+	}
+}
 
 // linkOps 返回可用的 netlink 操作实现：已注入则用注入值，否则回退到真实 netlinkOps。
 // 保证即使直接构造 &linuxPlatform{}（如测试）也不会因 ops 为 nil 而 panic。
@@ -322,7 +334,25 @@ func (p *linuxPlatform) Restore() error {
 		keep(p.tun.Close())
 		logger.WithStage(logger.StageTUN).Infof("TUN %s 已关闭并清理", p.devName)
 	}
+	// 断开恢复链：把按源选路期间调整的 rp_filter 恢复原值（best-effort、幂等；
+	// ClearPlan 还会再调一次，nothing-to-do 时不会重复写）。
+	p.restoreRpFilter()
 	return firstErr
+}
+
+// ResolvedContext 实现可选 platform.PhysicalContextProvider：
+// 返回 ApplyPlan 解析出的真实连接上下文，供诊断快照记录完整 rule 源 IP。
+func (p *linuxPlatform) ResolvedContext() (PhysicalContext, bool) {
+	p.routeMu.Lock()
+	defer p.routeMu.Unlock()
+	if p.routeState == nil {
+		return PhysicalContext{}, false
+	}
+	ctx := p.routeState.ctx
+	if ctx.PhysIP == nil && ctx.TunIP == nil && ctx.PhysGW == nil {
+		return PhysicalContext{}, false
+	}
+	return PhysicalContext{TunIP: cloneIP(ctx.TunIP), PhysIP: cloneIP(ctx.PhysIP), PhysGW: cloneIP(ctx.PhysGW)}, true
 }
 
 // 编译期断言：linuxPlatform 满足 Platform 与 TUNDevice 读取接口。

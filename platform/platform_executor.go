@@ -5,6 +5,8 @@
 // policy.Manager 通过类型断言获取，未实现则安全降级——这是 209 测试零回退的根本保证。
 package platform
 
+import "net"
+
 // PlatformCapability 描述当前平台对策略路由能力的上报。
 // 由 PlatformExecutor.Capability() 返回，供 PolicyManager 决定热切换或降级重连，
 // 并供 Web 页面标注能力差异（Windows 无源选路 → 提示 SSH 回包无法完全保护）。
@@ -53,4 +55,28 @@ type ApplyWarner interface {
 	// ApplyWarnings 返回最近一次 ApplyPlan 产生的降级原因；空切片表示完全成功。
 	// 实现方须在每次 ApplyPlan 开始时清空，避免上一轮警告残留到本轮。
 	ApplyWarnings() []string
+}
+
+// PhysicalContext 是策略执行器在 ApplyPlan 中解析出的连接上下文（只读诊断信息）。
+// 用途：诊断快照记录真实 physIP，修复"快照缺 rule 100 的源 IP"这类清理盲区。
+type PhysicalContext struct {
+	TunIP  net.IP
+	PhysIP net.IP
+	PhysGW net.IP
+}
+
+// PhysicalContextProvider 是 PlatformExecutor 的**可选**扩展接口。
+// 未实现时诊断快照退回配置快照里的 IP（旧 mock / Windows 零回退），
+// rescue 仍可通过主表默认路由重新发现物理 IP，不依赖本接口。
+type PhysicalContextProvider interface {
+	ResolvedContext() (PhysicalContext, bool)
+}
+
+// AsPhysicalContextProvider 安全获取已解析连接上下文能力。
+func AsPhysicalContextProvider(pf any) (PhysicalContextProvider, bool) {
+	if pf == nil {
+		return nil, false
+	}
+	p, ok := pf.(PhysicalContextProvider)
+	return p, ok
 }

@@ -98,3 +98,64 @@ func TestStartupResidualSkipsWithoutCleaner(t *testing.T) {
 	s.pf = &restoreErrPlatform{}
 	s.cleanResidualOnStartup() // 不 panic 即可
 }
+
+// rpAwareStartupPlatform 在 mock platform 上叠加 rp_filter 可选接口，验证启动自愈链路。
+type rpAwareStartupPlatform struct {
+	*restoreErrPlatform
+	restores int
+}
+
+func (p *rpAwareStartupPlatform) EnsureLoose([]string, string) *diagnostics.RpFilterSnapshot {
+	return nil
+}
+func (p *rpAwareStartupPlatform) RestoreOriginals() *diagnostics.RpFilterSnapshot {
+	p.restores++
+	return nil
+}
+func (p *rpAwareStartupPlatform) Adjustment() *diagnostics.RpFilterSnapshot { return nil }
+
+// TestStartupResidualRestoresRpFilter 验证崩溃自愈只在无活跃连接时恢复 rp_filter；
+// 进程仍存活（可能是新连接）时绝不触碰系统 sysctl。
+func TestStartupResidualRestoresRpFilter(t *testing.T) {
+	cases := []struct {
+		name  string
+		alive processalive.State
+		want  int
+	}{
+		{"进程存活不触碰", processalive.Alive, 0},
+		{"无权限查询按存活处理", processalive.NoAccess, 0},
+		{"判定未知保守按存活处理", processalive.Unknown, 0},
+		{"进程已退出自愈", processalive.Gone, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setupStartupResidual(t, 71926, tc.alive)
+			pf := &rpAwareStartupPlatform{restoreErrPlatform: &restoreErrPlatform{}}
+			s := New(&config.Config{})
+			s.pf = pf
+			s.cleanResidualOnStartup()
+			if pf.restores != tc.want {
+				t.Fatalf("rp_filter 恢复调用次数 = %d, want %d", pf.restores, tc.want)
+			}
+		})
+	}
+}
+
+// TestStartupResidualRestoresRpFilterSkipsWhenCheckFails 是 QA BUG-1 的回归测试：
+// 进程判定函数返回 error（checked=false）时，即使 pending state 存在也绝不能碰 sysctl，
+// 否则可能把仍在跑 PBR 的活跃连接打回 strict 并断网（且残留路由还没清，半清理状态）。
+func TestStartupResidualRestoresRpFilterSkipsWhenCheckFails(t *testing.T) {
+	setupStartupResidual(t, 71926, processalive.Gone)
+	orig := startupProcessCheck
+	startupProcessCheck = func(int) (processalive.State, error) {
+		return processalive.Unknown, errors.New("内核查询失败")
+	}
+	t.Cleanup(func() { startupProcessCheck = orig })
+	pf := &rpAwareStartupPlatform{restoreErrPlatform: &restoreErrPlatform{}}
+	s := New(&config.Config{})
+	s.pf = pf
+	s.cleanResidualOnStartup()
+	if pf.restores != 0 {
+		t.Fatalf("判定失败时不得触碰 sysctl, restores=%d", pf.restores)
+	}
+}

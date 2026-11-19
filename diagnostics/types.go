@@ -64,6 +64,16 @@ type PlanSnapshot struct {
 	TableRoutes      []TableRouteSpec `json:"table_routes,omitempty"`
 	MainRoutes       []MainRouteSpec  `json:"main_routes,omitempty"`
 	OtherRoutes      []string         `json:"other_routes,omitempty"`
+
+	// ---- 崩溃自愈/精确清理辅助信息（缺失时 rescue 会重新发现，零回退）----
+	// PhysIP/TunIP/PhysGW 记录 ApplyPlan 解析出的真实上下文，修复"快照只记了 rule 101、
+	// 没记 rule 100（physIP 未注入）导致 rescue 漏删物理规则"的问题。
+	PhysIP string `json:"phys_ip,omitempty"`
+	TunIP  string `json:"tun_ip,omitempty"`
+	PhysGW string `json:"phys_gw,omitempty"`
+
+	// RpFilter 记录按源选路启用时 rp_filter 的调整前后值；无策略路由时为 nil。
+	RpFilter *RpFilterSnapshot `json:"rp_filter,omitempty"`
 }
 
 // Record 是诊断日志的一行（JSON Lines）。

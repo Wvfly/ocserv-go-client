@@ -184,8 +184,27 @@ func (m *PolicyManager) applyLocked(ctx context.Context, p Policy) ApplyResult {
 	// 时只写计划摘要，不采集系统状态（旧 mock / Windows 降级均零回退）。
 	recordSnapshot := func(phase, outcome string) {
 		rec := diagnostics.NewRecord(phase, string(next.Mode), outcome)
-		rec.Snapshot = platform.PlanSnapshotFromPlan(&plan,
-			m.base.TunnelIP, m.base.PhysIP, m.base.PhysGW, m.base.ServerIP)
+		// 真实上下文优先：ApplyPlan 内部 DiscoverContext 找到的 physIP 旧版未回填到
+		// ConfigSnapshot，导致快照缺 rule 100。这里补齐，rescue 可直接精确重建规则。
+		tunIP, physIP, physGW := m.base.TunnelIP, m.base.PhysIP, m.base.PhysGW
+		if provider, ok := platform.AsPhysicalContextProvider(m.exec); ok {
+			if resolved, ok := provider.ResolvedContext(); ok {
+				if tunIP == nil {
+					tunIP = resolved.TunIP
+				}
+				if physIP == nil {
+					physIP = resolved.PhysIP
+				}
+				if physGW == nil {
+					physGW = resolved.PhysGW
+				}
+			}
+		}
+		rec.Snapshot = platform.PlanSnapshotFromPlan(&plan, tunIP, physIP, physGW, m.base.ServerIP)
+		// rp_filter 前后值随快照落盘：崩溃后可从 diagnostics.log 直接看到改动。
+		if rpm, ok := m.exec.(platform.RpFilterManager); ok {
+			rec.Snapshot.RpFilter = rpm.Adjustment()
+		}
 		if collector, ok := platform.AsNetworkDiagnostics(m.exec); ok {
 			rec.System = collector.CollectNetworkState()
 		}

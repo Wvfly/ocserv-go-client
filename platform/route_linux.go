@@ -500,6 +500,37 @@ func (p *linuxPlatform) clearState(st *routeExecutionState) error {
 	return firstErr
 }
 
+// deleteProjectOrphanRules 是 auditResidual 与 rescue CleanResidual **共用**的孤儿 rule 清理器。
+//
+// 统一原因：上一轮只有切换后的自检会 RuleList 扫描孤儿，rescue 却只按快照删 rule；
+// 当快照缺少 rule 100 的源 IP（physIP 未注入）时，自检能删、rescue 删不掉，现场断网。
+// 本函数沿用 isProjectRule 四重硬闸（table/priority 成对、/32 源、src 精确等于
+// ctx.PhysIP/TunIP），known 中的身份键一律跳过，绝不误删本次登记项或他人规则。
+func deleteProjectOrphanRules(pol policyOps, ctx RouteContext, known map[string]bool) []string {
+	lister, ok := pol.(ruleLister)
+	if !ok {
+		return []string{"注入的 policyOps 不支持只读 RuleList，跳过孤儿规则扫描"}
+	}
+	rules, err := lister.RuleList(netlink.FAMILY_V4)
+	if err != nil {
+		return []string{fmt.Sprintf("扫描孤儿 ip rule 失败: %v", err)}
+	}
+	var warnings []string
+	for i := range rules {
+		r := &rules[i]
+		if !isProjectRule(r, ctx) || known[ruleIdentity(r)] {
+			continue
+		}
+		if err := pol.RuleDel(r); err != nil && !errors.Is(err, syscall.ENOENT) {
+			warnings = append(warnings, fmt.Sprintf("清理孤儿 ip rule 失败: %s: %v", r.String(), err))
+			continue
+		}
+		logger.WithStage(logger.StageTUN).Warnf(
+			"发现并清理本项目孤儿 ip rule: %s（table 路由已切换，残留规则会导致源 IP 命中空表）", r.String())
+	}
+	return warnings
+}
+
 // auditResidual 在策略切换完成后做一次**只读自检**：先 RuleList / RouteList 取系统现状，
 // 再用严格三元组/身份键比对本次 state（以及清理失败暂存的 orphaned）登记的资源，
 // 只删除能够确认为本项目、却未被任何 state 认领的孤儿 rule 与 table 100/101 路由。
@@ -514,7 +545,7 @@ func (p *linuxPlatform) auditResidual(state *routeExecutionState) {
 	ops := p.linkOps()
 
 	ctx := state.ctx
-	lister, ok := pol.(ruleLister)
+	_, ok := pol.(ruleLister)
 	if ctx.PhysIP == nil || ctx.TunIP == nil {
 		// tunnel_only/custom 计划本身不解析上下文；仅在本项目真实实现（或实现了只读列举
 		// 能力的测试 fake）下补做一次只读发现，既有 fakePolicyOps 不会触发额外调用。
@@ -528,36 +559,23 @@ func (p *linuxPlatform) auditResidual(state *routeExecutionState) {
 	}
 
 	// 1) 孤儿 rule：系统现存 - （本次 state + 暂存 orphaned）。
-	if ok && ctx.PhysIP != nil && ctx.TunIP != nil {
-		rules, err := lister.RuleList(netlink.FAMILY_V4)
-		if err != nil {
-			logger.WithStage(logger.StageTUN).Warnf("孤儿规则自检读取 ip rule 失败: %v", err)
-		} else {
-			known := make(map[string]bool)
-			for _, st := range append([]*routeExecutionState{state}, p.orphaned...) {
-				if st == nil {
-					continue
-				}
-				for _, r := range st.rules {
-					known[ruleIdentity(r)] = true
-				}
+	//    与 rescue 的 CleanResidual 共用 deleteProjectOrphanRules，确保两处清理行为一致
+	//    （上一轮只在自检里扫描孤儿 rule，rescue 只按快照删，导致 rule 100 漏删）。
+	if !ok {
+		logger.WithStage(logger.StageTUN).Debugf("注入的 policyOps 不支持只读 RuleList，跳过孤儿规则自检")
+	} else if ctx.PhysIP != nil || ctx.TunIP != nil {
+		known := make(map[string]bool)
+		for _, st := range append([]*routeExecutionState{state}, p.orphaned...) {
+			if st == nil {
+				continue
 			}
-			for i := range rules {
-				r := &rules[i]
-				if !isProjectRule(r, ctx) || known[ruleIdentity(r)] {
-					continue
-				}
-				if err := pol.RuleDel(r); err != nil && !errors.Is(err, syscall.ENOENT) {
-					logger.WithStage(logger.StageTUN).Warnf(
-						"自检清理孤儿 ip rule 失败: %s: %v", r.String(), err)
-					continue
-				}
-				logger.WithStage(logger.StageTUN).Warnf(
-					"自检发现并清理本项目孤儿 ip rule: %s（table 路由已切换，残留规则会导致源 IP 命中空表）", r.String())
+			for _, r := range st.rules {
+				known[ruleIdentity(r)] = true
 			}
 		}
-	} else if !ok {
-		logger.WithStage(logger.StageTUN).Debugf("注入的 policyOps 不支持只读 RuleList，跳过孤儿规则自检")
+		for _, w := range deleteProjectOrphanRules(pol, ctx, known) {
+			logger.WithStage(logger.StageTUN).Warnf("孤儿规则自检: %s", w)
+		}
 	}
 
 	// 2) 孤儿 table 路由：只扫专用表 100/101，主表一律不读删。
@@ -618,6 +636,16 @@ func (p *linuxPlatform) ApplyPlan(plan *RoutePlan) error {
 	}
 	logger.WithStage(logger.StageTUN).Infof("策略路由已应用 mode=%q sourceBased=%t rules=%d routes=%d",
 		plan.RequestedMode, plan.UsePolicyRouting, len(state.rules), len(state.routes))
+
+	// rp_filter（核心修复）：按源选路启用后，内核 max(all, iface)=strict(1) 会丢弃
+	// 非对称流导致真机断网；这里把 strict 调为 loose 并记住原值，切回非 PBR 时恢复。
+	// 全程 best-effort：写 sysctl 失败只告警，不回滚已落地的路由、不阻断连接。
+	if plan.UsePolicyRouting {
+		p.ensureRpFilterLoose(state.ctx, plan.RequestedMode)
+	} else {
+		p.restoreRpFilter()
+	}
+
 	// 切换完成自检：只读列举并精确清理可能从上次崩溃/EEXIST 漏登记遗留的孤儿资源。
 	p.auditResidual(state)
 	return nil
@@ -642,6 +670,8 @@ func (p *linuxPlatform) ClearPlan() error {
 		keep(p.clearState(st))
 	}
 	p.orphaned = nil
+	// 断开/切换清理策略路由后恢复 rp_filter 原值（幂等，失败不影响清理结果）。
+	p.restoreRpFilter()
 	if firstErr == nil {
 		logger.WithStage(logger.StageTUN).Debugf("策略路由已清理（幂等）")
 	}

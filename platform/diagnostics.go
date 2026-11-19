@@ -53,6 +53,11 @@ func PlanSnapshotFromPlan(plan *RoutePlan, tunIP, physIP, physGW, serverIP net.I
 		Mode:             plan.RequestedMode,
 		UsePolicyRouting: plan.UsePolicyRouting,
 		Reason:           plan.Reason,
+		// 记录真实上下文：rescue 优先用它们精确重建 rule 100/101，
+		// 旧快照缺字段时仍可回退到 rule src 或主表默认路由重新发现。
+		PhysIP: ipText(physIP),
+		TunIP:  ipText(tunIP),
+		PhysGW: ipText(physGW),
 	}
 	if plan.UsePolicyRouting {
 		if cidr := hostCIDR(physIP); cidr != "" {

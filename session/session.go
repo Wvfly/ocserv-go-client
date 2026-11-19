@@ -398,16 +398,37 @@ var (
 // 进程存活 / EPERM / 判定失败一律跳过，绝不误删正在使用的连接资源。
 // 本方法永不返回错误：清理失败只告警，不阻断本次新连接。
 func (s *Session) cleanResidualOnStartup() {
+	st, stateErr := state.Load()
+	var aliveState processalive.State
+	checked := false
+	if stateErr == nil && st != nil && st.PID > 0 {
+		if got, e := startupProcessCheck(st.PID); e == nil {
+			aliveState, checked = got, true
+		}
+	}
+
+	// 崩溃自愈第一项：恢复上次按源选路期间调整的 rp_filter。
+	// 只在"确有上次连接记录且进程判定明确为 Gone"时触碰。判定失败（checked=false）、
+	// Alive、NoAccess、Unknown 一律跳过：processalive 契约要求 Unknown 保守当作存活，
+	// 误恢复会把正在跑 PBR 的活跃连接打回 strict 并直接断网（QA BUG-1）。
+	if checked && stateErr == nil && st != nil && st.PID > 0 && aliveState == processalive.Gone {
+		if mgr, ok := platform.AsRpFilterManager(s.pf); ok {
+			if adj := mgr.RestoreOriginals(); adj != nil {
+				if adj.Warning != "" {
+					logger.WithStage(logger.StageSession).Warnf("rp_filter 启动自愈: %s", adj.Warning)
+				}
+				if len(adj.Changed) > 0 {
+					logger.WithStage(logger.StageSession).Warnf("rp_filter 启动自愈已恢复原值: %v", adj.Changed)
+				}
+			}
+		}
+	}
+
+	if stateErr != nil || st == nil || st.PID <= 0 || !checked || processalive.IsAlive(aliveState) {
+		return
+	}
 	cleaner, ok := startupCleaner(s.pf)
 	if !ok {
-		return
-	}
-	st, err := state.Load()
-	if err != nil || st == nil || st.PID <= 0 {
-		return
-	}
-	aliveState, err := startupProcessCheck(st.PID)
-	if err != nil || processalive.IsAlive(aliveState) {
 		return
 	}
 	snap := &diagnostics.PlanSnapshot{}

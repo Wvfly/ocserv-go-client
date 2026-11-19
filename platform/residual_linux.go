@@ -21,6 +21,7 @@ import (
 	"github.com/vishvananda/netlink"
 
 	"github.com/govpn/ocserv-go-client/diagnostics"
+	"github.com/govpn/ocserv-go-client/logger"
 )
 
 // CleanResidual 精确清理上次异常退出残留的本项目的网络资源。
@@ -30,10 +31,17 @@ func (p *linuxPlatform) CleanResidual(snap *diagnostics.PlanSnapshot) diagnostic
 	pol := p.policyOpsOrDefault()
 	ops := p.linkOps()
 
-	// 1) 精确删除 ip rule：只认快照三元组，绝不按 table/priority 模糊删。
+	// 1) 精确删除 ip rule：先按快照三元组删（绝不模糊删），再用与 auditResidual
+	//    相同的四重硬闸扫描系统现存规则，补删快照漏记的孤儿 rule 100/101。
+	//
+	// 真机根因（12:48:10 现场）：快照只记了 rule 101（from 172.25.7.186/32），
+	// 没有 rule 100（from 192.168.146.129/32）——因为 physIP 当时未注入 ConfigSnapshot，
+	// 但 ApplyPlan 运行时 DiscoverContext 发现并真的下发了 rule 100。旧 rescue 只删
+	// 快照里的规则，于是 rule 100 永久残留，资源回收后 SSH 又断。
+	known := make(map[string]bool)
 	if snap == nil || len(snap.Rules) == 0 {
 		report.Warnings = append(report.Warnings,
-			"无 ip rule 快照记录：无法精确识别源 IP，已跳过 rule 删除（避免误删他人规则）")
+			"无 ip rule 快照记录：将尝试按主表默认路由重新发现物理 IP；无法确定时跳过 rule 删除（避免误删他人规则）")
 	} else {
 		for _, spec := range snap.Rules {
 			rule, ok := ruleFromSpec(spec)
@@ -43,6 +51,7 @@ func (p *linuxPlatform) CleanResidual(snap *diagnostics.PlanSnapshot) diagnostic
 						spec.SrcCIDR, spec.Table, spec.Priority))
 				continue
 			}
+			known[ruleIdentity(rule)] = true // 已处理的不再进入扫描路径，避免重复删
 			if err := pol.RuleDel(rule); err != nil {
 				if !errors.Is(err, syscall.ENOENT) {
 					report.Warnings = append(report.Warnings,
@@ -54,6 +63,17 @@ func (p *linuxPlatform) CleanResidual(snap *diagnostics.PlanSnapshot) diagnostic
 			report.Removed = append(report.Removed,
 				fmt.Sprintf("已删除 ip rule: from %s lookup %d priority %d",
 					spec.SrcCIDR, spec.Table, spec.Priority))
+		}
+	}
+	// 扫描补删：物理 IP 来源优先级 = 快照 PhysIP > 快照 rule100 src > 主表默认路由重新发现；
+	// TUN IP 来源 = 快照 TunIP > 快照 rule101 src。全拿不到时只告警、一条都不猜删。
+	ctx := cleanupContextFromSnapshot(pol, snap)
+	if ctx.PhysIP == nil && ctx.TunIP == nil {
+		report.Warnings = append(report.Warnings,
+			"无法确定本项目规则源 IP（快照无记录且主表默认路由不可读），已跳过孤儿 rule 扫描（避免误删）")
+	} else {
+		for _, w := range deleteProjectOrphanRules(pol, ctx, known) {
+			report.Warnings = append(report.Warnings, w)
 		}
 	}
 
@@ -138,7 +158,63 @@ func (p *linuxPlatform) CleanResidual(snap *diagnostics.PlanSnapshot) diagnostic
 			}
 		}
 	}
+
+	// 5) 崩溃遗留的 rp_filter：按落盘原值恢复；无记账时只告警不猜（best-effort）。
+	if adj := p.restoreRpFilter(); adj != nil && adj.Warning != "" {
+		report.Warnings = append(report.Warnings, adj.Warning)
+	}
 	return report
+}
+
+// cleanupContextFromSnapshot 重建"本项目规则源 IP"识别上下文，用于 rescue 扫描孤儿 rule。
+//
+// 来源优先级：快照字段（新快照完整）> 快照 rule 三元组（旧快照也有 101）>
+// 主表默认路由 DiscoverContext（物理 IP 兜底，只读）。任何一步失败都只降级，
+// 绝不臆造 IP —— isProjectRule 的四重硬闸会挡住所有无法确认归属的规则。
+func cleanupContextFromSnapshot(pol policyOps, snap *diagnostics.PlanSnapshot) RouteContext {
+	ctx := RouteContext{}
+	if snap != nil {
+		ctx.PhysIP = ipv4OrNil(net.ParseIP(snap.PhysIP))
+		ctx.TunIP = ipv4OrNil(net.ParseIP(snap.TunIP))
+		ctx.PhysGW = ipv4OrNil(net.ParseIP(snap.PhysGW))
+		for _, spec := range snap.Rules {
+			rule, ok := ruleFromSpec(spec)
+			if !ok || rule.Src == nil {
+				continue
+			}
+			if rule.Table == PhysicalRouteTableID && rule.Priority == PhysicalRulePriority && ctx.PhysIP == nil {
+				ctx.PhysIP = cloneIP(ipv4OrNil(rule.Src.IP))
+			}
+			if rule.Table == TunnelRouteTableID && rule.Priority == TunnelRulePriority && ctx.TunIP == nil {
+				ctx.TunIP = cloneIP(ipv4OrNil(rule.Src.IP))
+			}
+		}
+	}
+	// 主表默认路由发现：即使快照完全没有物理 IP，也能可靠识别 rule 100。
+	if ctx.PhysIP == nil || ctx.PhysGW == nil {
+		discoveredIP, discoveredGW, err := pol.DiscoverContext()
+		if err != nil {
+			if ctx.PhysIP == nil {
+				logger.WithStage(logger.StageTUN).Warnf("rescue 无法重新发现物理源 IP，rule 100 将跳过: %v", err)
+			}
+		} else {
+			if ctx.PhysIP == nil {
+				ctx.PhysIP = cloneIP(ipv4OrNil(discoveredIP))
+			}
+			if ctx.PhysGW == nil {
+				ctx.PhysGW = cloneIP(ipv4OrNil(discoveredGW))
+			}
+		}
+	}
+	return ctx
+}
+
+// ipv4OrNil 只接受 IPv4；nil/非法/IPv6 一律返回 nil。
+func ipv4OrNil(ip net.IP) net.IP {
+	if ip == nil {
+		return nil
+	}
+	return ip.To4()
 }
 
 // ruleFromSpec 把快照记录转成精确匹配的 netlink.Rule。

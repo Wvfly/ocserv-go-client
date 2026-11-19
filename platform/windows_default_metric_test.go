@@ -62,8 +62,9 @@ func TestBuildRouteArgsWithMetric(t *testing.T) {
 }
 
 // TestAddRoutesOnlyDefaultRouteHasMetric 路径二（建连期）：默认路由带 metric=1，
-// 网关例外 /32 走原物理接口、具体网段走 TUN，二者都不带 metric（SSH 红线）。
+// 具体网段走 TUN 不带 metric；网关 /32 例外已彻底移除（SSH 红线不变）。
 func TestAddRoutesOnlyDefaultRouteHasMetric(t *testing.T) {
+	// 故意保留网关与原接口缓存：即使二者存在，AddRoutes 也不得生成 gw/32。
 	p := &windowsPlatform{
 		devName:       "govpn0",
 		excludedGW:    net.ParseIP("10.88.36.1").To4(),
@@ -80,12 +81,16 @@ func TestAddRoutesOnlyDefaultRouteHasMetric(t *testing.T) {
 		t.Fatalf("AddRoutes 失败: %v", err)
 	}
 	want := []string{
-		`interface ipv4 add route 10.88.36.1/32 6`,
 		`interface ipv4 add route 0.0.0.0/0 "govpn0" metric=1`,
 		`interface ipv4 add route 8.8.8.8/32 "govpn0"`,
 	}
 	if !reflect.DeepEqual(calls, want) {
-		t.Fatalf("AddRoutes 调用序列不符（只有默认路由应带 metric）\n got=%v\nwant=%v", calls, want)
+		t.Fatalf("AddRoutes 调用序列不符（只有默认路由应带 metric，且无网关 /32）\n got=%v\nwant=%v", calls, want)
+	}
+	for _, c := range calls {
+		if strings.Contains(c, "10.88.36.1/32") {
+			t.Fatalf("建连期不得添加网关 /32 例外: %s", c)
+		}
 	}
 	// routeSpec 不含 metric：Restore 逆序删除仍按三元组，不得带 metric。
 	calls = nil
@@ -100,8 +105,8 @@ func TestAddRoutesOnlyDefaultRouteHasMetric(t *testing.T) {
 }
 
 // TestApplyPlanOnlyDefaultRouteHasMetric 路径一（策略应用）：默认路由带 metric=1，
-// 网关例外 /32、SSH 对端 /32、LAN 例外、隧道具体网段都不带；ClearPlan 的 delete
-// 也不带，且仍能删除默认路由。
+// LAN 例外、隧道具体网段都不带；真机 BugFix 后不再添加网关/SSH 对端 /32 钉住；
+// ClearPlan 的 delete 也不带，且仍能删除默认路由。
 func TestApplyPlanOnlyDefaultRouteHasMetric(t *testing.T) {
 	p := &windowsPlatform{
 		devName:       "govpn0",
@@ -114,8 +119,8 @@ func TestApplyPlanOnlyDefaultRouteHasMetric(t *testing.T) {
 		return nil, nil
 	}
 	p.cmdRunner = func(name string, args ...string) ([]byte, error) {
-		// 注入一条 SSH 会话，让对端 /32 钉住路径也进入断言范围。
-		return []byte("TCP 192.168.1.10:51234 10.0.1.115:22 ESTABLISHED 1234\n"), nil
+		t.Error("ApplyPlan 不应再调用外部命令扫 SSH 对端（netstat）")
+		return nil, nil
 	}
 	plan := &RoutePlan{
 		RequestedMode: ModeGlobalExcludeLAN,
@@ -135,6 +140,10 @@ func TestApplyPlanOnlyDefaultRouteHasMetric(t *testing.T) {
 	for _, c := range calls {
 		if !strings.Contains(c, " add route ") {
 			continue
+		}
+		// 真机 BugFix：不得再出现网关/SSH 对端 /32 钉住。
+		if strings.Contains(c, "10.88.36.1/32") || strings.Contains(c, "10.0.1.115/32") {
+			t.Fatalf("不应添加网关/SSH 对端 /32 钉住: %s", c)
 		}
 		if strings.Contains(c, "add route 0.0.0.0/0") {
 			defaultFound = true

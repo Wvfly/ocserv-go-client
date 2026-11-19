@@ -1,9 +1,10 @@
 //go:build windows
 // +build windows
 
-// Package platform —— global 降级策略的“单点失败不拖垮整体”回归测试。
-// 网关 /32 例外是额外保护：失败只能降级为 partial，不能回滚默认路由、
-// 更不能把 ApplyPlan 置为 error 导致页面 apply_status=failed 且 routes 为空。
+// Package platform —— global 降级策略的执行回归测试。
+// 真机 BugFix：ApplyPlan 不再添加网关 /32 与 SSH 对端 /32 钉住
+// （这类更精确的 /32 会压过 LAN 例外 /16，导致内网主机不通）；
+// 自动路由严格对齐用户手工方案：服务端/32 + LAN 例外 + 默认路由。
 package platform
 
 import (
@@ -17,66 +18,61 @@ import (
 	"github.com/govpn/ocserv-go-client/model"
 )
 
-func TestApplyPlanGatewayExceptionBestEffort(t *testing.T) {
+// TestApplyPlanNeverPinsGatewayOrSSHPeers 真机 BugFix 回归：ApplyPlan 不得再
+// 添加物理网关 /32 与 SSH 对端 /32 钉住——这类更精确的 /32 会压过 LAN 例外 /16
+// （真机 192.168.146.129/32 压过 192.168.0.0/16），导致内网主机 ping 不通。
+// 默认路由仍须落地，且不应产生降级警告或回滚。带捕获力：把两类 /32 钉住逻辑
+// 任意一条加回，本用例立即失败。
+func TestApplyPlanNeverPinsGatewayOrSSHPeers(t *testing.T) {
 	p := &windowsPlatform{
 		devName:       "govpn0",
 		excludedGW:    net.ParseIP("10.88.36.1").To4(),
 		excludedIface: "6",
 	}
-	// 真实中文 netsh 的错误输出是 GBK 字节；用 UTF-8 字符串占位会在解码后被
-	// 二次乱码，反而掩盖 runNetsh → ApplyPlan → warning 的解码链路。
-	gbkErr, encErr := simplifiedchinese.GBK.NewEncoder().Bytes([]byte("找不到网络路径"))
-	if encErr != nil {
-		t.Fatalf("构造 GBK 错误输出失败: %v", encErr)
-	}
 	var calls []string
 	p.runner = func(args ...string) ([]byte, error) {
-		joined := strings.Join(args, " ")
-		calls = append(calls, joined)
-		if strings.Contains(joined, "10.88.36.1/32") {
-			return gbkErr, errors.New("exit status 1")
-		}
+		calls = append(calls, strings.Join(args, " "))
 		return nil, nil
 	}
-	p.cmdRunner = func(name string, args ...string) ([]byte, error) { return nil, nil }
+	// 注入一条已建立的 SSH 会话：若 netstat 扫对端钉住被误加回，会 add 10.0.1.115/32。
+	cmdCalled := false
+	p.cmdRunner = func(name string, args ...string) ([]byte, error) {
+		cmdCalled = true
+		return []byte("TCP 192.168.1.10:51234 10.0.1.115:22 ESTABLISHED 1234\n"), nil
+	}
 
 	def := net.IPNet{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)}
 	plan := &RoutePlan{RequestedMode: ModeGlobalExcludeLAN, DefaultRoute: &model.Route{Dest: def}}
 	if err := p.ApplyPlan(plan); err != nil {
-		t.Fatalf("网关例外失败不应让 ApplyPlan 整体失败: %v", err)
+		t.Fatalf("ApplyPlan 不应失败: %v", err)
 	}
 
-	// 核心：默认路由仍须落地（全局代理真正生效），不能随单点失败一起回滚。
+	// 默认路由仍须落地（全局代理真正生效）。
 	foundDefault := false
 	for _, c := range calls {
 		if strings.Contains(c, "add route 0.0.0.0/0") && strings.Contains(c, `"govpn0"`) {
 			foundDefault = true
 		}
+		// 捕获力：任何物理网关 /32 或 SSH 对端 /32 的 add 都算回归。
+		if strings.Contains(c, "10.88.36.1/32") || strings.Contains(c, "10.0.1.115/32") {
+			t.Fatalf("不应再添加网关/SSH 对端 /32 钉住: %s", c)
+		}
+		if strings.Contains(c, "delete route") {
+			t.Fatalf("无失败不应回滚, calls=%v", calls)
+		}
 	}
 	if !foundDefault {
 		t.Fatalf("默认路由应仍被添加, calls=%v", calls)
 	}
-	// 只断言“add 被调用”还不够：若随后全量回滚，默认路由会被 delete 撤掉，
-	// 页面又会回到策略未生效——正是现场 bug 的表现。必须确认无回滚。
-	for _, c := range calls {
-		if strings.Contains(c, "delete route") {
-			t.Fatalf("网关例外失败不得回滚已落地的默认路由, calls=%v", calls)
-		}
+	// netstat 扫 SSH 会话的入口也应整体移除。
+	if cmdCalled {
+		t.Fatal("ApplyPlan 不应再调用外部命令扫 SSH 会话（netstat）")
+	}
+	// 网关例外 best-effort 降级路径已随网关 /32 一起移除，不应再产生警告。
+	if got := p.ApplyWarnings(); len(got) != 0 {
+		t.Fatalf("不应产生网关/对端降级警告, 实际 %v", got)
 	}
 
-	warnings := p.ApplyWarnings()
-	if len(warnings) != 1 || !strings.Contains(warnings[0], "网关例外路由") {
-		t.Fatalf("应上报 1 条网关例外降级警告, 实际 %v", warnings)
-	}
-	if !strings.Contains(warnings[0], "SSH") {
-		t.Fatalf("警告应明确提示 SSH/DTLS 风险, 实际 %q", warnings[0])
-	}
-	// 端到端验证 GBK 解码链路：原始错误文本必须可读地进入 warning。
-	if !strings.Contains(warnings[0], "找不到网络路径") {
-		t.Fatalf("警告应含可读的 GBK 解码结果, 实际 %q", warnings[0])
-	}
-
-	// 下一轮应用前必须清空，避免上一轮 partial 原因残留。
 	p.clearWarnings()
 	if len(p.ApplyWarnings()) != 0 {
 		t.Fatal("clearWarnings 后应无残留警告")
@@ -299,9 +295,10 @@ func TestApplyPlanNoWarningOnSuccess(t *testing.T) {
 }
 
 // TestApplyPlanRerunAlreadyExistsAllRoutesIdempotent 连续切换策略的现场回归：
-// 网关 /32、SSH 对端 /32、例外路由、隧道路由全部报“对象已存在”时（上一轮残留），
-// ApplyPlan 必须幂等成功——不置 failed、不产生“添加失败”warning、不回滚，
-// 且全部登记进 planRoutes 供 ClearPlan 断开时统一清理。
+// 默认路由、例外路由、隧道路由全部报“对象已存在”时（上一轮残留），ApplyPlan
+// 必须幂等成功——不置 failed、不产生“添加失败”warning、不回滚，且全部登记进
+// planRoutes 供 ClearPlan 断开时统一清理。真机 BugFix 后登记集严格为 3 条：
+// 默认路由 + 例外路由 + 隧道路由，绝不含网关/SSH 对端 /32 钉住。
 func TestApplyPlanRerunAlreadyExistsAllRoutesIdempotent(t *testing.T) {
 	p := &windowsPlatform{
 		devName:       "govpn0",
@@ -321,9 +318,10 @@ func TestApplyPlanRerunAlreadyExistsAllRoutesIdempotent(t *testing.T) {
 		}
 		return nil, nil
 	}
-	// 注入一条已建立的 SSH 会话，让对端钉住路径也覆盖到“对象已存在”。
+	// 即便注入一条已建立的 SSH 会话，也不应触发任何对端钉住。
 	p.cmdRunner = func(name string, args ...string) ([]byte, error) {
-		return []byte("TCP 192.168.1.10:51234 10.0.1.115:22 ESTABLISHED 1234\n"), nil
+		t.Error("ApplyPlan 不应再调用外部命令扫 SSH 会话（netstat）")
+		return nil, nil
 	}
 
 	def := net.IPNet{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)}
@@ -343,16 +341,17 @@ func TestApplyPlanRerunAlreadyExistsAllRoutesIdempotent(t *testing.T) {
 		if strings.Contains(c, "delete route") {
 			t.Fatalf("幂等成功不得回滚, calls=%v", calls)
 		}
+		// 捕获力：任何钉住 /32 的 add 都算回归。
+		if strings.Contains(c, "10.88.36.1/32") || strings.Contains(c, "10.0.1.115/32") {
+			t.Fatalf("不应再添加网关/SSH 对端 /32 钉住: %s", c)
+		}
 	}
-	// 网关 /32 与默认路由的“对象已存在”都是正常状态，不应产生 partial 降级警告。
 	if got := p.ApplyWarnings(); len(got) != 0 {
 		t.Fatalf("幂等成功不应产生“添加失败”警告, 实际 %v", got)
 	}
-	// 五条路由都应登记供 ClearPlan 统一清理（含幂等命中的项）。
+	// 三条路由都应登记供 ClearPlan 统一清理（含幂等命中的项）。
 	want := map[string]bool{
 		"0.0.0.0/0":         false,
-		"10.88.36.1/32":     false,
-		"10.0.1.115/32":     false,
 		"10.0.0.0/8":        false,
 		"43.138.189.225/32": false,
 	}
@@ -489,9 +488,10 @@ func TestApplyPlanTunnelRouteRealFailureStillFails(t *testing.T) {
 	}
 }
 
-// TestApplyPlanSSHPeerRealFailureNotBlocking SSH 对端钉住真失败仍为 best-effort：
-// 仅记日志、不阻断策略、不回滚；幂等替换不改变这段语义。
-func TestApplyPlanSSHPeerRealFailureNotBlocking(t *testing.T) {
+// TestApplyPlanIgnoresSSHSessions 真机 BugFix 回归：即便系统存在已建立的 SSH
+// 会话，ApplyPlan 也不得为其添加任何对端 /32 钉住，也不得调用 netstat 扫描。
+// 带捕获力：把 SSH 对端钉住逻辑加回，本用例立即失败。
+func TestApplyPlanIgnoresSSHSessions(t *testing.T) {
 	p := &windowsPlatform{
 		devName:       "govpn0",
 		excludedGW:    net.ParseIP("10.88.36.1").To4(),
@@ -499,28 +499,32 @@ func TestApplyPlanSSHPeerRealFailureNotBlocking(t *testing.T) {
 	}
 	var calls []string
 	p.runner = func(args ...string) ([]byte, error) {
-		joined := strings.Join(args, " ")
-		calls = append(calls, joined)
-		if strings.Contains(joined, "add route 10.0.1.115/32") {
-			return []byte("Access is denied.\r\n"), errors.New("exit status 1")
-		}
+		calls = append(calls, strings.Join(args, " "))
 		return nil, nil
 	}
+	cmdCalled := false
 	p.cmdRunner = func(name string, args ...string) ([]byte, error) {
+		cmdCalled = true
 		return []byte("TCP 192.168.1.10:51234 10.0.1.115:22 ESTABLISHED 1234\n"), nil
 	}
 
 	def := net.IPNet{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)}
 	plan := &RoutePlan{RequestedMode: ModeGlobalExcludeLAN, DefaultRoute: &model.Route{Dest: def}}
 	if err := p.ApplyPlan(plan); err != nil {
-		t.Fatalf("SSH 对端钉住真失败不应阻断 ApplyPlan: %v", err)
+		t.Fatalf("ApplyPlan 不应失败: %v", err)
+	}
+	if cmdCalled {
+		t.Fatal("存在 SSH 会话也不得再触发 netstat 扫描对端钉住")
 	}
 	for _, c := range calls {
+		if strings.Contains(c, "10.0.1.115/32") || strings.Contains(c, "10.88.36.1/32") {
+			t.Fatalf("不应添加 SSH 对端/网关 /32 钉住: %s", c)
+		}
 		if strings.Contains(c, "delete route") {
-			t.Fatalf("SSH 对端钉住真失败不应回滚, calls=%v", calls)
+			t.Fatalf("无失败不应回滚, calls=%v", calls)
 		}
 	}
 	if got := p.ApplyWarnings(); len(got) != 0 {
-		t.Fatalf("SSH 钉住真失败仅记日志，不应产生 partial 警告, 实际 %v", got)
+		t.Fatalf("不应产生降级警告, 实际 %v", got)
 	}
 }

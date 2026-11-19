@@ -5,8 +5,11 @@
 //
 // Windows 无 source-based routing 等价能力，global 类只能降级为：
 //
-//	主表默认路由（走 TUN） + 物理网关 /32 例外 + LAN 例外 + SSH 对端 /32 钉住。
+//	主表默认路由（走 TUN） + LAN 例外（含服务端 /32 钉住 + 3 条私网段）。
 //
+// 软件自动添加的路由与用户手工方案完全对齐：服务端/32 + 10/8 + 172.16/12 +
+// 192.168/16 + 默认路由（dev govpn0）。不再扫 netstat 加 SSH 对端 /32、也不加
+// 物理网关 /32：这两类更精确的 /32 会压过 LAN 例外 /16，导致内网主机不通。
 // 页面需明确标注“无法完全保护 SSH 回包，建议物理控制台操作”（Capability.Note）。
 //
 // 所有 netsh 命令沿用 windows_netsh.go 的 build*Args / netshRunner / commandRunner
@@ -224,45 +227,6 @@ func (p *windowsPlatform) rollbackPlanRoutes(undo []func() error) {
 	}
 }
 
-// parseSSHPeers 从 `netstat -ano -p tcp` 输出解析已建立的 SSH 会话对端 IPv4。
-// 纯文本解析、可离线单测；只认 TCP/ESTABLISHED/:22，忽略 IPv6 与非法行。
-func parseSSHPeers(output string) []net.IP {
-	var out []net.IP
-	seen := make(map[string]bool)
-	for _, line := range strings.Split(output, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 4 || !strings.EqualFold(fields[0], "TCP") ||
-			!strings.EqualFold(fields[3], "ESTABLISHED") {
-			continue
-		}
-		local, lport, err1 := net.SplitHostPort(fields[1])
-		remote, rport, err2 := net.SplitHostPort(fields[2])
-		if err1 != nil || err2 != nil {
-			continue
-		}
-		peer := ""
-		switch {
-		case rport == "22":
-			peer = remote
-		case lport == "22":
-			peer = local
-		default:
-			continue
-		}
-		ip := net.ParseIP(peer)
-		if ip == nil || ip.To4() == nil || ip.IsUnspecified() {
-			continue
-		}
-		key := ip.To4().String()
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		out = append(out, ip.To4())
-	}
-	return out
-}
-
 // ApplyPlan 降级应用计划：先加新路由，成功后删除旧计划（先加后删）；失败逆序回滚。
 func (p *windowsPlatform) ApplyPlan(plan *RoutePlan) error {
 	if plan == nil {
@@ -296,24 +260,11 @@ func (p *windowsPlatform) ApplyPlan(plan *RoutePlan) error {
 		}
 	}
 
-	// 1) 主表默认路由（仅 Windows global 降级计划非空）+ 网关 /32 例外，防“建连即断网”。
+	// 1) 主表默认路由（仅 Windows global 降级计划非空）。
+	// 不再添加物理网关 /32 与 SSH 对端 /32 钉住：这类更精确的 /32 会压过
+	// 10/8、172.16/12、192.168/16 例外路由，导致发往该内网主机的流量被
+	// 错误送进隧道（真机 192.168.146.129/32 压过 192.168.0.0/16 即为此因）。
 	if plan.DefaultRoute != nil && isDefaultIPv4Route(plan.DefaultRoute.Dest) {
-		if gw != nil && gw.To4() != nil && iface != "" {
-			gwNet := net.IPNet{IP: gw.To4(), Mask: net.CIDRMask(32, 32)}
-			// 幂等容错：连续切换策略时该 /32 可能已由上一轮残留，netsh 报“对象已存在”
-			// 应视为成功（登记供清理、不压 undo、不告警）；真失败仍走下方 recordWarning。
-			if err := p.addPlanRouteIdempotent(gwNet, iface, "", &added, &undo); err != nil {
-				// 网关 /32 是“额外保护”而非策略主体：加不上不应回滚已成功的默认路由、
-				// 更不应把整个策略置 failed（旧行为会让页面谎报失败，且 global 完全未生效）。
-				// 这里降级为 warning + 继续，由 policy 层经 ApplyWarner 读走并置 StatusPartial，
-				// 如实表达“部分保护”。SSH 红线不回退：默认路由仍只由 DefaultRoute 承载，
-				// TunnelRoutes 中的 0.0.0.0/0 仍被下方的 H1 二次拦截拒绝。
-				msg := fmt.Sprintf("网关例外路由 %s 添加失败（接口 %s），SSH/DTLS 回包可能不受保护: %v",
-					gwNet.String(), iface, err)
-				p.recordWarning("%s", msg)
-				logger.WithStage(logger.StageTUN).Warnf("%s", msg)
-			}
-		}
 		// 默认路由幂等容错：netsh 报“对象已存在”说明路由本就在（建连 AddRoutes
 		// 或上次策略残留），正是全局路由期望状态，不能当作致命失败全量回滚并置 failed。
 		// SSH 红线不变：0.0.0.0/0 仍只由 DefaultRoute 承载，下方 TunnelRoutes 的
@@ -322,24 +273,6 @@ func (p *windowsPlatform) ApplyPlan(plan *RoutePlan) error {
 		// 路由 metric 必须写在 add route 上，否则系统自动算出 257 被物理网卡默认路由压过。
 		if err := p.addPlanRouteIdempotentWithMetric(plan.DefaultRoute.Dest, p.devName, "", defaultRouteMetric, &added, &undo); err != nil {
 			return fail(fmt.Errorf("添加默认路由失败: %w", err))
-		}
-
-		// SSH 对端 /32 钉住原网关：只保护当前已建立会话，
-		// 无法覆盖全部 SSH 回包，页面必须标注该限制。
-		if gw != nil && gw.To4() != nil && iface != "" {
-			out, e := p.commandRunnerOrDefault()("netstat", "-ano", "-p", "tcp")
-			if e != nil {
-				logger.WithStage(logger.StageTUN).Warnf("读取 SSH 会话失败，跳过对端钉住: %v", e)
-			} else {
-				for _, peer := range parseSSHPeers(string(out)) {
-					peerNet := net.IPNet{IP: peer, Mask: net.CIDRMask(32, 32)}
-					// 幂等容错：对端 /32 钉住可能已存在，不能因“对象已存在”刷告警；
-					// 真失败仍按原语义仅记 warning、不阻断整个策略。
-					if err := p.addPlanRouteIdempotent(peerNet, iface, gw.To4().String(), &added, &undo); err != nil {
-						logger.WithStage(logger.StageTUN).Warnf("SSH 对端 %s 钉住失败: %v", peer, err)
-					}
-				}
-			}
 		}
 	}
 
@@ -464,9 +397,9 @@ func (p *windowsPlatform) Capability() PlatformCapability {
 	return PlatformCapability{
 		SourceBasedRouting: false,
 		CanHotSwitchGlobal: false,
-		Note: "Windows 无 source-based routing：global 降级为主表默认路由 + 网关/LAN/SSH 对端例外；" +
-			"网关例外路由为 best-effort，失败时策略标记为部分保护(partial_reconnect)，" +
-			"无法完全保护 SSH 回包，建议物理控制台操作",
+		Note: "Windows 无 source-based routing：global 降级为主表默认路由 + LAN 例外" +
+			"（服务端/32 + 3 条私网段）；不添加网关/SSH 对端 /32 钉住（会压过 LAN 例外 " +
+			"导致内网不通），无法完全保护 SSH 回包，建议物理控制台操作",
 	}
 }
 

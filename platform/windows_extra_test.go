@@ -3,7 +3,7 @@
 
 // Package platform —— Windows 增量补强离线单测（QA 独立验证）。
 // 针对架构 V2/V6 成败关键路径补齐覆盖：DLL 符号缺失/LoadLibrary 失败不 panic、
-// recover 真正兜住 lazy DLL panic、网关例外决策的保守分支、Restore 末尾关 TUN
+// recover 真正兜住 lazy DLL panic、建连期不添加网关 /32 的守卫、Restore 末尾关 TUN
 // 与错误收集、netsh 全构造器的注入防护、TUN Write 正常/失败与致命读错误。
 // 全部通过注入实现，不触碰真实 wintun.dll / 注册表 / netsh / 管理员权限。
 package platform
@@ -139,19 +139,19 @@ func TestRecoverWintunPanicDirect(t *testing.T) {
 	}
 }
 
-// ---------- V6 成败关键：网关例外路由的保守分支 ----------
-
-func TestAddRoutesGatewayExceptionConservativeBranches(t *testing.T) {
+// ---------- 建连期守卫：无论是否缓存网关/接口，AddRoutes 都不得添加 gw/32 ----------
+func TestAddRoutesNeverAddsGatewayException(t *testing.T) {
 	defaultRoute := model.Route{Dest: net.IPNet{IP: net.ParseIP("0.0.0.0").To4(), Mask: net.CIDRMask(0, 32)}}
+	want := `interface ipv4 add route 0.0.0.0/0 "govpn0" metric=1`
 
 	cases := []struct {
-		name          string
-		gw            net.IP
-		iface         string
-		wantCallCount int
+		name  string
+		gw    net.IP
+		iface string
 	}{
-		{"无默认网关-只加默认路由", nil, "", 1},
-		{"有网关但无原接口-跳过例外", net.ParseIP("192.168.1.1").To4(), "", 1},
+		{"无默认网关", nil, ""},
+		{"有网关但无原接口", net.ParseIP("192.168.1.1").To4(), ""},
+		{"有网关且有原接口", net.ParseIP("192.168.1.1").To4(), "12"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -167,14 +167,16 @@ func TestAddRoutesGatewayExceptionConservativeBranches(t *testing.T) {
 			if err := p.AddRoutes(dev, []model.Route{defaultRoute}); err != nil {
 				t.Fatalf("AddRoutes 失败: %v", err)
 			}
-			if len(calls) != tc.wantCallCount {
-				t.Fatalf("应产生 %d 条路由调用，实际 %d: %v", tc.wantCallCount, len(calls), calls)
+			if len(calls) != 1 || calls[0] != want {
+				t.Fatalf("只应加带 metric=1 的默认路由（绝不加网关 /32）\n got=%v\nwant=[%s]", calls, want)
 			}
-			if calls[0] != `interface ipv4 add route 0.0.0.0/0 "govpn0" metric=1` {
-				t.Fatalf("应只加带 metric=1 的默认路由走 TUN，实际: %s", calls[0])
+			for _, c := range calls {
+				if strings.Contains(c, "/32") {
+					t.Fatalf("建连期不得添加任何 /32 钉住路由: %s", c)
+				}
 			}
-			if len(p.addedRoutes) != tc.wantCallCount {
-				t.Fatalf("addedRoutes 记录数不符: %d", len(p.addedRoutes))
+			if len(p.addedRoutes) != 1 || p.addedRoutes[0].OnInterface != "govpn0" {
+				t.Fatalf("addedRoutes 应只记录走 TUN 的默认路由，实际 %+v", p.addedRoutes)
 			}
 		})
 	}

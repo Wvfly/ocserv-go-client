@@ -145,7 +145,7 @@ func TestBuildRouteArgs(t *testing.T) {
 	noVia := buildRouteArgs("add", "192.168.1.1/32", "12", "")
 	wantNoVia := []string{"interface", "ipv4", "add", "route", "192.168.1.1/32", "12"}
 	if !reflect.DeepEqual(noVia, wantNoVia) {
-		t.Fatalf("网关例外路由（数字索引）参数不符\n got=%v\nwant=%v", noVia, wantNoVia)
+		t.Fatalf("数字接口索引（裸写）参数不符\n got=%v\nwant=%v", noVia, wantNoVia)
 	}
 	def := buildRouteArgs("add", "0.0.0.0/0", "govpn0", "")
 	if len(def) != 6 || def[4] != "0.0.0.0/0" || def[5] != `"govpn0"` {
@@ -230,8 +230,10 @@ func TestFindPhysicalGateway(t *testing.T) {
 	}
 }
 
-// ---------- 8. AddRoutes：full tunnel 先加 gw/32 例外再加默认路由 ----------
-func TestWindowsAddRoutesGatewayException(t *testing.T) {
+// ---------- 8. AddRoutes：建连期绝不添加网关 /32，只加下发的默认路由 ----------
+func TestWindowsAddRoutesNoGatewayException(t *testing.T) {
+	// 即使 ConfigureAddress 已缓存网关与原接口，也不得据此生成 gw/32：
+	// global_exclude_lan 下服务端常态下发默认路由，gw/32 会压过 LAN 例外网段。
 	p := &windowsPlatform{
 		devName:       "govpn0",
 		excludedGW:    net.ParseIP("192.168.1.1").To4(),
@@ -247,17 +249,20 @@ func TestWindowsAddRoutesGatewayException(t *testing.T) {
 	if err := p.AddRoutes(dev, []model.Route{defaultRoute}); err != nil {
 		t.Fatalf("AddRoutes 失败: %v", err)
 	}
-	if len(calls) != 2 {
-		t.Fatalf("应产生 2 条 add route 调用，实际 %d: %v", len(calls), calls)
+	want := []string{`interface ipv4 add route 0.0.0.0/0 "govpn0" metric=1`}
+	if !reflect.DeepEqual(calls, want) {
+		t.Fatalf("应只添加带 metric=1 的默认路由（不得有网关 /32）\n got=%v\nwant=%v", calls, want)
 	}
-	if calls[0] != `interface ipv4 add route 192.168.1.1/32 12` {
-		t.Fatalf("第一条应为 gw/32 走原接口索引（裸写）的例外路由，实际: %s", calls[0])
+	for _, c := range calls {
+		if strings.Contains(c, "/32") {
+			t.Fatalf("建连期不得添加任何 /32 钉住路由: %s", c)
+		}
 	}
-	if calls[1] != `interface ipv4 add route 0.0.0.0/0 "govpn0" metric=1` {
-		t.Fatalf("第二条应为带 metric=1 的默认路由走 TUN，实际: %s", calls[1])
+	if len(p.addedRoutes) != 1 {
+		t.Fatalf("应只记录 1 条默认路由供 Restore 逆序删除，实际 %d", len(p.addedRoutes))
 	}
-	if len(p.addedRoutes) != 2 {
-		t.Fatalf("应记录 2 条路由供 Restore 逆序删除，实际 %d", len(p.addedRoutes))
+	if p.addedRoutes[0].OnInterface != "govpn0" {
+		t.Fatalf("默认路由必须走 TUN，实际接口 %q", p.addedRoutes[0].OnInterface)
 	}
 }
 

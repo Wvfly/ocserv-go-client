@@ -176,7 +176,7 @@ func buildSetMetricArgs(name string) []string {
 }
 
 // buildRouteArgs: netsh interface ipv4 {add|delete} route CIDR <iface> [via]
-// via 为空表示 on-link（无下一跳），用于网关例外与直连路由。
+// via 为空表示 on-link（无下一跳），用于直连路由。
 // 接口索引（纯数字）裸写、接口名加引号，详见 interfaceArg 注释。
 func buildRouteArgs(verb, cidr, name, via string) []string {
 	if (verb != "add" && verb != "delete") || !validIfaceName.MatchString(name) || cidr == "" {
@@ -201,7 +201,7 @@ func buildRouteArgs(verb, cidr, name, via string) []string {
 const defaultRouteMetric = 1
 
 // buildRouteArgsWithMetric 在 buildRouteArgs 之上为 add 命令附加显式 metric=<n>。
-// 仅用于默认路由指向 TUN 的场景；其它路由（网关例外 /32、LAN、隧道具体网段）
+// 仅用于默认路由指向 TUN 的场景；其它路由（LAN 例外、隧道具体网段）
 // 必须继续调用 buildRouteArgs，绝不能带 metric，避免改变其选路优先级。
 //
 // 参数顺序遵循 Microsoft Learn 语法：
@@ -379,7 +379,8 @@ func parseInterfaceIndex(output, metric string) string {
 	return fallback
 }
 
-// findPhysicalGateway 解析当前物理默认网关及其接口索引，供 full tunnel 的 gw/32 例外路由使用。
+// findPhysicalGateway 解析当前物理默认网关及其接口索引，
+// 供 ApplyPlan 的 LAN 例外经原物理接口转发使用。
 func findPhysicalGateway(r netshRunner) (net.IP, string, error) {
 	out, err := r("interface", "ipv4", "show", "route")
 	if err != nil {
@@ -391,7 +392,7 @@ func findPhysicalGateway(r netshRunner) (net.IP, string, error) {
 	}
 	ifaces, ifErr := r("interface", "ipv4", "show", "interfaces")
 	if ifErr != nil {
-		// 网关已拿到，接口索引缺失时降级：由调用方 Warn 并跳过例外路由。
+		// 网关已拿到，接口索引缺失时降级：由调用方 Warn，LAN 例外仍经网关转发。
 		return gw, "", nil
 	}
 	return gw, parseInterfaceIndex(string(ifaces), metric), nil

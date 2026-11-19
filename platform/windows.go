@@ -38,8 +38,8 @@ type windowsPlatform struct {
 	addedAddr     bool
 	addedRoutes   []routeSpec
 	dnsApplied    bool
-	excludedGW    net.IP // full tunnel 网关例外地址
-	excludedIface string // 网关例外路由要走的原物理接口索引
+	excludedGW    net.IP // 物理默认网关，供 ApplyPlan 的 LAN 例外经原接口转发
+	excludedIface string // 该网关对应的原物理接口索引（同上）
 	restored      bool
 	restoreOnce   sync.Once
 
@@ -47,7 +47,7 @@ type windowsPlatform struct {
 	runner    netshRunner
 	cmdRunner commandRunner
 
-	// applyWarnings 记录最近一次 ApplyPlan 的降级原因（如网关例外路由加不上）。
+	// applyWarnings 记录最近一次 ApplyPlan 的降级原因（如 LAN 例外路由加不上）。
 	// 由 policy 层经可选 ApplyWarner 接口读取，用于把状态标为 partial 而非谎报成功。
 	warnMu        sync.Mutex
 	applyWarnings []string
@@ -108,8 +108,8 @@ func (p *windowsPlatform) CreateTUN(name string, mtu int) (dev TUNDevice, err er
 	return tun, nil
 }
 
-// ConfigureAddress 先缓存物理默认网关（full tunnel 例外用），再设静态地址与 metric=1。
-// 此时尚未给 TUN 配地址，物理默认路由仍在，可正确解析网关。
+// ConfigureAddress 先缓存物理默认网关与原接口（供 ApplyPlan 的 LAN 例外经物理网关转发），
+// 再设静态地址与 metric=1。此时尚未给 TUN 配地址，物理默认路由仍在，可正确解析网关。
 func (p *windowsPlatform) ConfigureAddress(dev TUNDevice, ip net.IP, mask net.IPMask) error {
 	name := dev.Name()
 	if e := validateInterfaceName(name); e != nil {
@@ -121,12 +121,12 @@ func (p *windowsPlatform) ConfigureAddress(dev TUNDevice, ip net.IP, mask net.IP
 	if p.excludedGW == nil {
 		gw, iface, e := findPhysicalGateway(p.netshRunnerOrDefault())
 		if e != nil {
-			logger.WithStage(logger.StageTUN).Warnf("未找到默认网关，full tunnel 可能导致 DTLS 失联: %v", e)
+			logger.WithStage(logger.StageTUN).Warnf("未缓存物理默认网关，策略路由将在 ApplyPlan 时重新发现: %v", e)
 		} else {
 			p.excludedGW = gw
 			p.excludedIface = iface
 			if iface == "" {
-				logger.WithStage(logger.StageTUN).Warnf("已找到默认网关 %s，但未定位原接口索引，跳过网关例外路由", gw)
+				logger.WithStage(logger.StageTUN).Warnf("已缓存物理默认网关 %s，但未定位原接口索引，LAN 例外将使用 TUN 接口名", gw)
 			}
 		}
 	}
@@ -159,8 +159,9 @@ func (p *windowsPlatform) SetMTU(dev TUNDevice, mtu int) error {
 	return nil
 }
 
-// AddRoutes 添加下发路由；遇 0.0.0.0/0 时先加 gw/32 走原接口的例外路由，
-// 防止 full tunnel 下新建 UDP socket 的 DTLS 通道“建连即断网”。
+// AddRoutes 添加下发路由：默认路由与具体网段均只指向 TUN，默认路由显式低 metric。
+// 不再添加物理网关 /32 例外——真机 global_exclude_lan 下服务端常态下发默认路由，
+// 该 /32 会压过 10/8、172.16/12、192.168/16 例外，导致内网主机 ping 不通。
 func (p *windowsPlatform) AddRoutes(dev TUNDevice, routes []model.Route) error {
 	name := dev.Name()
 	if e := validateInterfaceName(name); e != nil {
@@ -171,18 +172,6 @@ func (p *windowsPlatform) AddRoutes(dev TUNDevice, routes []model.Route) error {
 			continue
 		}
 		cidr := r.Dest.String()
-		if isDefaultIPv4Route(r.Dest) && p.excludedGW != nil && p.excludedIface != "" {
-			spec := net.IPNet{IP: p.excludedGW.To4(), Mask: net.CIDRMask(32, 32)}
-			args := buildRouteArgs("add", spec.String(), p.excludedIface, "")
-			if args == nil {
-				return fmt.Errorf("%w: 构造网关例外路由失败", ErrTunnelSetup)
-			}
-			if e := p.runNetsh(p.netshRunnerOrDefault(), args...); e != nil {
-				return e
-			}
-			p.addedRoutes = append(p.addedRoutes, routeSpec{Dest: spec, OnInterface: p.excludedIface})
-			logger.WithStage(logger.StageTUN).Infof("已添加网关例外路由 %s -> 原接口 %s", spec.String(), p.excludedIface)
-		}
 		via := ""
 		if r.Via != nil && r.Via.To4() != nil {
 			via = r.Via.To4().String()
@@ -191,8 +180,8 @@ func (p *windowsPlatform) AddRoutes(dev TUNDevice, routes []model.Route) error {
 		if isDefaultIPv4Route(r.Dest) {
 			// 默认路由指向 TUN 必须显式低 metric，否则系统自动算出 257，
 			// 被物理网卡默认路由（本现场 metric=45）压过，VPN 无法上网。
-			// SSH 红线不变：0.0.0.0/0 仍只指向 TUN；上方网关例外 /32 走原物理接口，
-			// 保持不带 metric，保护 DTLS/SSH 回包。
+			// SSH 红线不变：0.0.0.0/0 只指向 TUN；LAN 例外由 ApplyPlan 经物理网关下发，
+			// 建连期不再附加任何网关 /32 钉住。
 			args = buildRouteArgsWithMetric("add", cidr, name, via, defaultRouteMetric)
 		} else {
 			args = buildRouteArgs("add", cidr, name, via)
@@ -205,7 +194,7 @@ func (p *windowsPlatform) AddRoutes(dev TUNDevice, routes []model.Route) error {
 		}
 		p.addedRoutes = append(p.addedRoutes, routeSpec{Dest: r.Dest, Via: r.Via, OnInterface: name})
 	}
-	logger.WithStage(logger.StageTUN).Infof("已添加 %d 条路由（含网关例外）", len(p.addedRoutes))
+	logger.WithStage(logger.StageTUN).Infof("已添加 %d 条路由", len(p.addedRoutes))
 	return nil
 }
 
@@ -246,7 +235,7 @@ func (p *windowsPlatform) SetDNS(cfg model.DNSConfig) error {
 	return nil
 }
 
-// Restore 严格逆序恢复：DNS→flushdns→路由逆序（含网关例外）→地址→关闭 TUN。
+// Restore 严格逆序恢复：DNS→flushdns→路由逆序→地址→关闭 TUN。
 // 收集所有错误但继续清理，最终返回第一个错误；sync.Once 保证幂等
 // （Forwarder.Run 与 Session.Close 都会触发清理）。
 // 关键：只关闭适配器句柄，绝不调用 Uninstall()——适配器保留供下次复用。

@@ -64,8 +64,9 @@ func noopCmdRunner(name string, args ...string) ([]byte, error) { return nil, ni
 
 // TestApplyPlanTwiceSamePlanNoDelete 复现用户场景：对同一 RoutePlan 连续两次
 // ApplyPlan，第二次所有 add 命中“对象已存在”幂等成功。修复前第二次会把
-// 第一次登记、新计划仍在用的 8 条路由全部 delete（route print 变空）；
-// 修复后差集为空，一条都不删，且 planRoutes 去重。
+// 第一次登记、新计划仍在用的路由全部 delete（route print 变空）；
+// 修复后差集为空，一条都不删，且 planRoutes 去重。真机 BugFix 后登记集
+// 不再含网关/SSH 对端 /32 钉住。
 func TestApplyPlanTwiceSamePlanNoDelete(t *testing.T) {
 	gbkErr, encErr := simplifiedchinese.GBK.NewEncoder().Bytes([]byte("对象已存在。"))
 	if encErr != nil {
@@ -99,8 +100,8 @@ func TestApplyPlanTwiceSamePlanNoDelete(t *testing.T) {
 			{Dest: mustCIDR(t, "9.9.9.9/32")},
 		},
 	}
-	// 8 条 = 网关/32 + 默认路由 + 2 例外 + 4 隧道。
-	const wantRoutes = 8
+	// 7 条 = 默认路由 + 2 例外 + 4 隧道（网关 /32 已移除）。
+	const wantRoutes = 7
 
 	// ---- 第一次应用：无旧计划，不应删除 ----
 	if err := p.ApplyPlan(plan); err != nil {
@@ -139,7 +140,6 @@ func TestApplyPlanTwiceSamePlanNoDelete(t *testing.T) {
 	// 核心 3：路由仍在——delete=0 已证明系统路由表未被删；再逐条确认在册。
 	wantDests := map[string]bool{
 		"0.0.0.0/0":         false,
-		"10.88.36.1/32":     false,
 		"10.0.0.0/8":        false,
 		"172.16.0.0/12":     false,
 		"43.138.189.225/32": false,
@@ -148,6 +148,10 @@ func TestApplyPlanTwiceSamePlanNoDelete(t *testing.T) {
 		"9.9.9.9/32":        false,
 	}
 	for _, rs := range routes {
+		// 捕获力：网关 /32 钉住不得再被登记。
+		if rs.Dest.String() == "10.88.36.1/32" {
+			t.Errorf("不应再登记网关 /32 钉住, 实际 %v", routes)
+		}
 		if _, ok := wantDests[rs.Dest.String()]; ok {
 			wantDests[rs.Dest.String()] = true
 		}
@@ -190,12 +194,12 @@ func TestApplyPlanSwitchDeletesOnlyDifference(t *testing.T) {
 	planB := base
 	planB.TunnelRoutes = []model.Route{{Dest: r1}, {Dest: r2}} // 去掉 r3
 
-	// 旧计划 6 条 = 网关/32 + 默认路由 + LAN + r1 + r2 + r3。
+	// 旧计划 5 条 = 默认路由 + LAN + r1 + r2 + r3（网关 /32 已移除）。
 	if err := p.ApplyPlan(&planA); err != nil {
 		t.Fatalf("应用旧计划失败: %v", err)
 	}
-	if got := len(p.planRoutes()); got != 6 {
-		t.Fatalf("旧计划应登记 6 条, 实际 %d: %v", got, p.planRoutes())
+	if got := len(p.planRoutes()); got != 5 {
+		t.Fatalf("旧计划应登记 5 条, 实际 %d: %v", got, p.planRoutes())
 	}
 
 	// 切换到新计划。
@@ -217,7 +221,7 @@ func TestApplyPlanSwitchDeletesOnlyDifference(t *testing.T) {
 		t.Fatalf("应只删除不再需要的 %s, 实际删除: %s", r3.String(), deletes[0])
 	}
 	// 共用路由一条都不能被删。
-	shared := []string{def.String(), "10.88.36.1/32", lan.String(), r1.String(), r2.String()}
+	shared := []string{def.String(), lan.String(), r1.String(), r2.String()}
 	for _, s := range shared {
 		for _, d := range deletes {
 			if strings.Contains(d, s) {
@@ -225,14 +229,17 @@ func TestApplyPlanSwitchDeletesOnlyDifference(t *testing.T) {
 			}
 		}
 	}
-	// planRoutes 应只剩新计划的 5 条，且不含差集路由。
+	// planRoutes 应只剩新计划的 4 条，且不含差集路由。
 	routes := p.planRoutes()
-	if got := len(routes); got != 5 {
-		t.Fatalf("新计划应登记 5 条, 实际 %d: %v", got, routes)
+	if got := len(routes); got != 4 {
+		t.Fatalf("新计划应登记 4 条, 实际 %d: %v", got, routes)
 	}
 	for _, rs := range routes {
 		if rs.Dest.String() == r3.String() {
 			t.Fatalf("差集路由 %s 应从 planRoutes 移除", r3.String())
+		}
+		if rs.Dest.String() == "10.88.36.1/32" {
+			t.Fatalf("不应再登记网关 /32 钉住: %v", routes)
 		}
 	}
 }

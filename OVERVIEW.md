@@ -62,7 +62,7 @@ v1.3 修了 CONNECT 层，但用户实测仍 503 + 服务端 `no cookie found`�
 - **TUN**：`golang.zx2c4.com/wintun` WireGuard 官方纯 Go 绑定（MIT，CGO_ENABLED=0 可编译），L3 包模式适配 io.ReadWriteCloser，转发层零改动
 - **两个库坑规避**：① 无 DeleteAdapter → OpenAdapter 复用 + 断开只 Close；② lazy DLL panic → 预检（LoadLibraryEx + 11 符号校验）+ recover 兜底，DLL 缺失不 panic
 - **权限**：IsElevated() 检测 UAC 提权，非管理员退出码 3；DLL 缺失/位数错 → 退出码 6，错误含 wintun.net 下载地址
-- **网络**：netsh 配地址/路由/DNS，网关例外路由（gw/32 走原接口）防 DTLS 建连即断网，Restore 逆序幂等，注入防护（接口名白名单 + IP 规范化）
+- **网络**：netsh 配地址/路由/DNS，默认路由显式 metric=1；网关/SSH 对端 /32 钉住已彻底移除（会压过 LAN 例外导致内网 ping 不通），LAN 例外经物理网关转发；Restore 逆序幂等，注入防护（接口名白名单 + IP 规范化）
 - **上层零改动**：session/cmd/tunnel/cstp/auth/state 及 platform.go/linux.go/darwin.go 未改；另修复了一处**原有** Linux 编译错误（linux.go:110 指针方法调用）使 Linux 可编译
 - **交付**：Makefile 加 build-windows/package-windows，scripts/package-windows.bat 打 exe+dll zip（含 SHA256）
 

@@ -85,7 +85,7 @@ func init() {
 	// -D 是 daemon；-d 是全局 debug flag（root.go），大小写区分、可同时给出。
 	f.BoolVarP(&flagDaemon, "daemon", "D", false, "后台守护：父进程启动常驻子进程后立即返回（systemd 下自动忽略）")
 	f.BoolVar(&flagWeb, "web", false, "启用内置 Web 管理页（-D 时默认开启，可用 --web=false 关闭）")
-	f.StringVar(&flagListen, "listen", config.DefaultWebListen, "Web 监听地址（默认仅回环 127.0.0.1；非回环必须配置 token）")
+	f.StringVar(&flagListen, "listen", config.DefaultWebListen, "Web 监听地址（默认仅回环 127.0.0.1；非回环不再强制 token，不配 token 则 Web 无鉴权、风险自担）")
 	f.IntVar(&flagPort, "port", config.DefaultWebPort, "Web 监听端口（1..65535）")
 	f.StringVar(&flagToken, "token", "", "Web Bearer token（不安全：会进入进程列表；建议 GOVPN_WEB_TOKEN 或 --token-file）")
 	f.StringVar(&flagTokenFile, "token-file", "", "从 0600 权限文件读取 Web token（推荐）")

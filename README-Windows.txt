@@ -90,7 +90,8 @@ govpn for Windows —— 运行须知
 
    token 推荐先设置环境变量 GOVPN_WEB_TOKEN（PowerShell: set / env），或使用
    --token-file 指向 0600 权限文件；--token 明文会进入进程列表，仅用于排障。
-   非回环 --listen 必须配 token，否则启动失败。
+   非回环 --listen 不再强制要求 token：不配 token 也能启动，但此时 Web 无鉴权、
+   任何人可访问，请仅在可信网络暴露（风险自担）；配了 token 才会启用鉴权。
 
    路由策略：--route-mode tunnel_only|custom|global|global_exclude_lan
    默认 tunnel_only（等价旧版）。global 类在本平台是降级实现：主表默认路由 +

@@ -33,7 +33,11 @@ type Server struct {
 	closeOnce sync.Once
 }
 
-// New 构造 Web 服务。非回环监听且未配置 token 时直接拒绝启动（安全硬约束）。
+// New 构造 Web 服务。
+//
+// 安全说明：token 为空表示关闭鉴权，此时任何能访问监听地址的人都可无凭证操作 Web，
+// 包括 --listen 0.0.0.0 等非回环地址——是否暴露完全由配置者自行决定并自担风险；
+// 配置了 token（env/文件/flag 注入）则正常启用 Bearer/Cookie 鉴权。
 func New(cfg config.WebConfig, state StateProvider, controller Controller) (*Server, error) {
 	if state == nil || controller == nil {
 		return nil, fmt.Errorf("Web 初始化失败: 状态提供器与策略控制器不能为空")
@@ -46,9 +50,7 @@ func New(cfg config.WebConfig, state StateProvider, controller Controller) (*Ser
 		listen = config.DefaultWebListen
 	}
 	token := strings.TrimSpace(cfg.Token)
-	if !IsLoopback(listen) && token == "" {
-		return nil, fmt.Errorf("Web 初始化失败: 非回环监听 %s 必须配置 token（请用 GOVPN_WEB_TOKEN 或 --token-file）", listen)
-	}
+	// token 为空即关闭鉴权；不再因非回环监听而强制拒绝启动，是否暴露由配置者自担风险。
 	addr := net.JoinHostPort(listen, strconv.Itoa(cfg.Port))
 	s := &Server{
 		state:      state,

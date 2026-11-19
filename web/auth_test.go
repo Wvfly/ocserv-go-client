@@ -1,4 +1,4 @@
-// T04 认证与限流单测：token 默认关闭、Bearer/Cookie、401 矩阵、非回环强制 token、令牌桶。
+// T04 认证与限流单测：token 默认关闭、Bearer/Cookie、401 矩阵、非回环无 token 可启动且鉴权关闭、令牌桶。
 package web
 
 import (
@@ -112,20 +112,25 @@ func TestSubtleCompare(t *testing.T) {
 	}
 }
 
-// TestNonLoopbackRequiresToken 验证非回环监听无 token 拒绝启动。
-func TestNonLoopbackRequiresToken(t *testing.T) {
+// TestNonLoopbackWithoutTokenStarts 验证非回环监听无 token 也能正常启动且鉴权关闭；
+// 配置 token 时鉴权仍正常启用。是否鉴权由使用者自担风险，启动不再强制要求 token。
+func TestNonLoopbackWithoutTokenStarts(t *testing.T) {
 	st := &fakeState{}
 	ctl := &fakeController{}
 	for _, listen := range []string{"0.0.0.0", "192.168.1.10"} {
-		if _, err := New(config.WebConfig{Listen: listen, Port: 8300, Token: ""}, st, ctl); err == nil {
-			t.Errorf("非回环 %s 无 token 必须拒绝启动", listen)
-		} else if !strings.Contains(err.Error(), "token") {
-			t.Errorf("错误信息应提示 token: %v", err)
+		srv, err := New(config.WebConfig{Listen: listen, Port: 8300, Token: ""}, st, ctl)
+		if err != nil {
+			t.Errorf("非回环 %s 无 token 应可正常启动: %v", listen, err)
+			continue
+		}
+		if srv.auth.Enabled() {
+			t.Errorf("非回环 %s 无 token 时鉴权应关闭", listen)
 		}
 		if _, err := New(config.WebConfig{Listen: listen, Port: 8300, Token: authTokenValue}, st, ctl); err != nil {
 			t.Errorf("非回环配置 token 后应可启动: %v", err)
 		}
 	}
+	// 端口与空依赖校验与 token 无关，保持原有约束不变。
 	if _, err := New(config.WebConfig{Listen: "127.0.0.1", Port: 0, Token: ""}, st, ctl); err == nil {
 		t.Error("非法端口应被拒绝")
 	}

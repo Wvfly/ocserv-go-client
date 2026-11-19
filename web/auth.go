@@ -1,4 +1,5 @@
-// Package web —— token 认证、限流与回环绑定安全约束。
+// Package web —— token 认证、限流与监听地址回环判定。
+// 安全约定：token 为空即关闭鉴权（任何人可访问），是否启用由配置者自行选择并自担风险。
 package web
 
 import (
@@ -148,7 +149,8 @@ func clientIP(r *http.Request) string {
 }
 
 // IsLoopback 判断监听地址是否为回环（含 IPv4/IPv6/localhost）。
-// 非回环监听必须配置 token，否则拒绝启动（架构 §3.5）。
+// 保留为通用判定工具供需要的调用方使用；是否启用鉴权与是否回环无关，
+// 完全取决于是否配置了 token（token 为空即关闭鉴权，风险由使用者自担）。
 func IsLoopback(listen string) bool {
 	s := strings.ToLower(strings.TrimSpace(listen))
 	if s == "" || s == "localhost" {

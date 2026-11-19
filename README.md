@@ -202,7 +202,7 @@ GOVPN_WEB_TOKEN=s3cr3t govpn connect -s ... -u alice --password-stdin -D
 govpn connect -s ... -u alice --password-stdin -D --token-file /etc/govpn/token
 ```
 
-- 未配置 token 时接口免鉴权；只要监听非回环地址就必须配置 token，否则拒绝启动。
+- 未配置 token 时接口免鉴权（任何人可访问，请仅在可信网络暴露）；配置 token 后启用 Bearer/Cookie 鉴权。监听任意地址（含 0.0.0.0）都不再强制要求 token，是否鉴权由使用者自行选择、风险自担。
 - 登录后使用 Bearer Header（主）或 httpOnly Cookie；接口统一 code/data/message 信封。
 - 管理接口有令牌桶限流（默认 60 req/min/IP）；不提供 HTTPS，远程访问请前置反代或 SSH 隧道。
 

@@ -63,11 +63,23 @@ type policyOps interface {
 	DiscoverContext() (physIP, physGW net.IP, err error)
 }
 
+// ruleLister 是**可选**的只读能力：列举当前 IPv4 策略规则，供策略切换后自检孤儿。
+// 单独定义而不扩展 policyOps，是为了保持既有 fake 实现零改动：未实现该接口的
+// 注入对象只跳过规则自检（table 路由自检仍执行），生产 netlinkPolicyOps 实现之。
+type ruleLister interface {
+	RuleList(family int) ([]netlink.Rule, error)
+}
+
 // netlinkPolicyOps 是生产实现：全部走 netlink 包级函数（只读发现 + rule 增删）。
 type netlinkPolicyOps struct{}
 
 func (netlinkPolicyOps) RuleAdd(rule *netlink.Rule) error { return netlink.RuleAdd(rule) }
 func (netlinkPolicyOps) RuleDel(rule *netlink.Rule) error { return netlink.RuleDel(rule) }
+
+// RuleList 只读列举 IPv4 策略规则（自检用，绝不修改系统状态）。
+func (netlinkPolicyOps) RuleList(family int) ([]netlink.Rule, error) {
+	return netlink.RuleList(family)
+}
 
 // DiscoverContext 从主表默认路由读取原物理网关与源 IP。
 // 不修改任何主表路由；RouteGet 仅查询内核选路结果，不需要写权限。
@@ -106,6 +118,7 @@ func (p *linuxPlatform) policyOpsOrDefault() policyOps {
 type routeExecutionState struct {
 	rules  []*netlink.Rule
 	routes []*netlink.Route
+	ctx    RouteContext // 本次计划解析出的上下文，供切换后孤儿自检精确识别本项目的 /32 源
 }
 
 // routeUndo 是单步操作的撤销记录；区分 rule 与 route 两类资源。
@@ -135,12 +148,101 @@ func (p *linuxPlatform) rollback(undo []routeUndo) {
 	}
 }
 
-// addRuleWithUndo 添加 rule 并压入 undo；EEXIST 跳过且不记录（避免误删他人规则）。
-func (p *linuxPlatform) addRuleWithUndo(pol policyOps, rule *netlink.Rule,
+// ip4Equal 安全比较两个 IP 的 IPv4 形式；任一方无法转 IPv4 都返回 false。
+func ip4Equal(a, b net.IP) bool {
+	a4, b4 := a.To4(), b.To4()
+	return a4 != nil && b4 != nil && a4.Equal(b4)
+}
+
+// isProjectRule 精确判定一条规则是否属于本项目**本次连接上下文**。
+//
+// 认领 EEXIST 规则的硬闸（绝不误删）：
+//  1. table 必须恰为 100 或 101；
+//  2. priority 必须与 table 成对匹配（100→100、101→101），拒绝错位组合；
+//  3. src 必须是 IPv4 /32（掩码严格 32 位）；
+//  4. src 必须精确等于 ctx.PhysIP（table 100）或 ctx.TunIP（table 101）。
+//
+// 任何一项不满足（包括他人配置的同 table 规则）都返回 false：保持跳过、只告警、
+// 不认领、不删除。宁可留孤儿由自检/rescue 按快照处理，也绝不误删他人规则。
+func isProjectRule(rule *netlink.Rule, ctx RouteContext) bool {
+	if rule == nil || rule.Src == nil || rule.Src.IP == nil {
+		return false
+	}
+	ones, bits := rule.Src.Mask.Size()
+	if bits != 32 || ones != 32 || rule.Src.IP.To4() == nil {
+		return false
+	}
+	switch {
+	case rule.Table == PhysicalRouteTableID && rule.Priority == PhysicalRulePriority:
+		return ip4Equal(rule.Src.IP, ctx.PhysIP)
+	case rule.Table == TunnelRouteTableID && rule.Priority == TunnelRulePriority:
+		return ip4Equal(rule.Src.IP, ctx.TunIP)
+	default:
+		return false
+	}
+}
+
+// ruleIdentity 生成本项目规则的三元组身份键，供自检比对“已登记 vs 系统现存”。
+// 源 IP 统一转成 4 字节文本，避免 netlink 返回的 16 字节 IPv4 表示与新规则
+// 的 4 字节表示不同，被误判成孤儿而错删本次刚添加的规则。
+func ruleIdentity(rule *netlink.Rule) string {
+	src := "<nil>"
+	if rule.Src != nil && rule.Src.IP != nil {
+		if v4 := rule.Src.IP.To4(); v4 != nil {
+			ones, _ := rule.Src.Mask.Size()
+			src = fmt.Sprintf("%s/%d", v4.String(), ones)
+		} else {
+			src = rule.Src.String()
+		}
+	}
+	return fmt.Sprintf("%s|%d|%d", src, rule.Table, rule.Priority)
+}
+
+// isProjectTableRoute 判断路由是否在**本项目专用**的 table 100/101 内且为合法 IPv4 目标。
+// 主表（table 0/254）路由一律返回 false：同 CIDR 可能是用户自建，EEXIST 只跳过不认领。
+func isProjectTableRoute(route *netlink.Route) bool {
+	if route == nil || (route.Table != PhysicalRouteTableID && route.Table != TunnelRouteTableID) {
+		return false
+	}
+	if route.Dst == nil || route.Dst.IP == nil || route.Dst.Mask == nil || route.Dst.IP.To4() == nil {
+		return false
+	}
+	if route.Gw != nil && route.Gw.To4() == nil {
+		return false
+	}
+	return true
+}
+
+// routeIdentity 生成路由身份键（table + CIDR + 网关）；不比 LinkIndex，避免重启后
+// ifindex 变化导致同一条路由被误判为孤儿。
+func routeIdentity(route *netlink.Route) string {
+	gw := "<nil>"
+	if route.Gw != nil {
+		gw = route.Gw.String()
+	}
+	return fmt.Sprintf("%d|%s|%s", route.Table, routeDst(route), gw)
+}
+
+// addRuleWithUndo 添加 rule 并压入 undo。
+//
+// 孤儿 rule 根因修复：EEXIST 时若规则三元组与本次 ctx 精确匹配（isProjectRule），
+// 说明“上次崩溃/上次策略残留的本建项目规则”已存在。此时必须登记进 state 与 undo，
+// 让本次 ClearPlan / 后续策略切换能正常删除它；否则它永久游离在 state 之外，
+// 切换策略表被清空后成为孤儿（from physIP lookup 100 → 空表），真机表现为断网。
+// 无法确认归属的 EEXIST 规则保持跳过 + 告警，绝不认领。
+func (p *linuxPlatform) addRuleWithUndo(pol policyOps, rule *netlink.Rule, ctx RouteContext,
 	state *routeExecutionState, undo *[]routeUndo) error {
 	if err := pol.RuleAdd(rule); err != nil {
 		if errors.Is(err, syscall.EEXIST) {
-			logger.WithStage(logger.StageTUN).Debugf("策略规则 %s 已存在，跳过记录", rule.String())
+			if !isProjectRule(rule, ctx) {
+				logger.WithStage(logger.StageTUN).Warnf(
+					"策略规则 %s 已存在但三元组不匹配本次上下文，跳过且不认领（避免误删他人规则）", rule.String())
+				return nil
+			}
+			logger.WithStage(logger.StageTUN).Warnf(
+				"策略规则 %s 已存在且三元组精确匹配本项目，纳入本次状态管理（切换/断开时将删除）", rule.String())
+			state.rules = append(state.rules, rule)
+			*undo = append(*undo, routeUndo{policy: pol, rule: rule})
 			return nil
 		}
 		return fmt.Errorf("添加策略规则 %s 失败: %w", rule.String(), err)
@@ -150,12 +252,28 @@ func (p *linuxPlatform) addRuleWithUndo(pol policyOps, rule *netlink.Rule,
 	return nil
 }
 
-// addRouteWithUndo 添加路由并压入 undo；EEXIST 跳过且不记录（沿用 F2 修复语义）。
+// addRouteWithUndo 添加路由并压入 undo。
+//
+// EEXIST 分两类处理：
+//   - table 100/101 内、目标为合法 IPv4 的路由：与 rule 同理认领进 state/undo，
+//     否则残留路由同样会游离于切换清理之外；
+//   - 主表路由（服务端 /32 钉住、LAN 例外、隧道网段）：EEXIST 仍保持跳过不认领，
+//     因为无法区分“本项目残留”与“用户自建同 CIDR 路由”，误删代价高于残留，
+//     由 rescue 按诊断快照精确清理。
 func (p *linuxPlatform) addRouteWithUndo(ops linkOperator, route *netlink.Route,
 	state *routeExecutionState, undo *[]routeUndo) error {
 	if err := ops.RouteAdd(route); err != nil {
 		if errors.Is(err, syscall.EEXIST) {
-			logger.WithStage(logger.StageTUN).Debugf("路由 %s(table=%d) 已存在，跳过记录", routeDst(route), route.Table)
+			if isProjectTableRoute(route) {
+				logger.WithStage(logger.StageTUN).Warnf(
+					"路由 %s(table=%d) 已存在且属于本项目专用表，纳入本次状态管理",
+					routeDst(route), route.Table)
+				state.routes = append(state.routes, route)
+				*undo = append(*undo, routeUndo{link: ops, route: route})
+				return nil
+			}
+			logger.WithStage(logger.StageTUN).Debugf(
+				"路由 %s(table=%d) 已存在，跳过记录（主表/非专用表路由不认领）", routeDst(route), route.Table)
 			return nil
 		}
 		return fmt.Errorf("添加路由 %s(table=%d) 失败: %w", routeDst(route), route.Table, err)
@@ -269,14 +387,16 @@ func (p *linuxPlatform) buildPlanResources(plan *RoutePlan) (*routeExecutionStat
 		if err != nil {
 			return state, undo, err
 		}
+		// 保存解析后的上下文：切换自检需要用它精确识别 physIP/tunIP 的 /32 规则。
+		state.ctx = ctx
 
 		// 1) 先加 rule（优先级 100 物理表优先、101 隧道表次之）。
 		if err := p.addRuleWithUndo(pol,
-			policyRule(ctx.PhysIP, PhysicalRouteTableID, PhysicalRulePriority), state, &undo); err != nil {
+			policyRule(ctx.PhysIP, PhysicalRouteTableID, PhysicalRulePriority), ctx, state, &undo); err != nil {
 			return state, undo, err
 		}
 		if err := p.addRuleWithUndo(pol,
-			policyRule(ctx.TunIP, TunnelRouteTableID, TunnelRulePriority), state, &undo); err != nil {
+			policyRule(ctx.TunIP, TunnelRouteTableID, TunnelRulePriority), ctx, state, &undo); err != nil {
 			return state, undo, err
 		}
 
@@ -380,6 +500,96 @@ func (p *linuxPlatform) clearState(st *routeExecutionState) error {
 	return firstErr
 }
 
+// auditResidual 在策略切换完成后做一次**只读自检**：先 RuleList / RouteList 取系统现状，
+// 再用严格三元组/身份键比对本次 state（以及清理失败暂存的 orphaned）登记的资源，
+// 只删除能够确认为本项目、却未被任何 state 认领的孤儿 rule 与 table 100/101 路由。
+//
+// 安全约束：
+//   - 只认 isProjectRule 严格匹配的三元组，同 table 不同 src / 非 /32 / 非 100/101 优先级一律不动；
+//   - 只清理 table 100/101 内的孤儿路由，主表（含默认路由）永不触碰；
+//   - 清理失败暂存的 orphaned state 仍视为“已认领”，自检不会重复删除它们；
+//   - 注入的 policyOps 未实现 ruleLister 时跳过规则自检（既有 fake 零改动），只做路由自检。
+func (p *linuxPlatform) auditResidual(state *routeExecutionState) {
+	pol := p.policyOpsOrDefault()
+	ops := p.linkOps()
+
+	ctx := state.ctx
+	lister, ok := pol.(ruleLister)
+	if ctx.PhysIP == nil || ctx.TunIP == nil {
+		// tunnel_only/custom 计划本身不解析上下文；仅在本项目真实实现（或实现了只读列举
+		// 能力的测试 fake）下补做一次只读发现，既有 fakePolicyOps 不会触发额外调用。
+		if ok {
+			if resolved, err := p.resolveRouteContext(pol); err == nil {
+				ctx = resolved
+			} else {
+				logger.WithStage(logger.StageTUN).Warnf("孤儿规则自检无法解析上下文，规则部分跳过: %v", err)
+			}
+		}
+	}
+
+	// 1) 孤儿 rule：系统现存 - （本次 state + 暂存 orphaned）。
+	if ok && ctx.PhysIP != nil && ctx.TunIP != nil {
+		rules, err := lister.RuleList(netlink.FAMILY_V4)
+		if err != nil {
+			logger.WithStage(logger.StageTUN).Warnf("孤儿规则自检读取 ip rule 失败: %v", err)
+		} else {
+			known := make(map[string]bool)
+			for _, st := range append([]*routeExecutionState{state}, p.orphaned...) {
+				if st == nil {
+					continue
+				}
+				for _, r := range st.rules {
+					known[ruleIdentity(r)] = true
+				}
+			}
+			for i := range rules {
+				r := &rules[i]
+				if !isProjectRule(r, ctx) || known[ruleIdentity(r)] {
+					continue
+				}
+				if err := pol.RuleDel(r); err != nil && !errors.Is(err, syscall.ENOENT) {
+					logger.WithStage(logger.StageTUN).Warnf(
+						"自检清理孤儿 ip rule 失败: %s: %v", r.String(), err)
+					continue
+				}
+				logger.WithStage(logger.StageTUN).Warnf(
+					"自检发现并清理本项目孤儿 ip rule: %s（table 路由已切换，残留规则会导致源 IP 命中空表）", r.String())
+			}
+		}
+	} else if !ok {
+		logger.WithStage(logger.StageTUN).Debugf("注入的 policyOps 不支持只读 RuleList，跳过孤儿规则自检")
+	}
+
+	// 2) 孤儿 table 路由：只扫专用表 100/101，主表一律不读删。
+	routes, err := ops.RouteList(nil, netlink.FAMILY_V4)
+	if err != nil {
+		logger.WithStage(logger.StageTUN).Warnf("孤儿路由自检读取系统路由失败: %v", err)
+		return
+	}
+	knownRoutes := make(map[string]bool)
+	for _, st := range append([]*routeExecutionState{state}, p.orphaned...) {
+		if st == nil {
+			continue
+		}
+		for _, r := range st.routes {
+			knownRoutes[routeIdentity(r)] = true
+		}
+	}
+	for i := range routes {
+		r := &routes[i]
+		if !isProjectTableRoute(r) || knownRoutes[routeIdentity(r)] {
+			continue
+		}
+		if err := ops.RouteDel(r); err != nil && !errors.Is(err, syscall.ENOENT) {
+			logger.WithStage(logger.StageTUN).Warnf(
+				"自检清理孤儿路由失败: %s(table=%d): %v", routeDst(r), r.Table, err)
+			continue
+		}
+		logger.WithStage(logger.StageTUN).Warnf(
+			"自检发现并清理本项目孤儿路由: %s(table=%d)", routeDst(r), r.Table)
+	}
+}
+
 // ApplyPlan 原子应用路由计划：先加新资源，成功后删除旧计划；失败逆序回滚新资源。
 // 旧计划清理失败时保留新旧并存并告警（不强行回滚已生效的新路径，避免断网）。
 func (p *linuxPlatform) ApplyPlan(plan *RoutePlan) error {
@@ -408,6 +618,8 @@ func (p *linuxPlatform) ApplyPlan(plan *RoutePlan) error {
 	}
 	logger.WithStage(logger.StageTUN).Infof("策略路由已应用 mode=%q sourceBased=%t rules=%d routes=%d",
 		plan.RequestedMode, plan.UsePolicyRouting, len(state.rules), len(state.routes))
+	// 切换完成自检：只读列举并精确清理可能从上次崩溃/EEXIST 漏登记遗留的孤儿资源。
+	p.auditResidual(state)
 	return nil
 }
 
@@ -419,7 +631,8 @@ func (p *linuxPlatform) ClearPlan() error {
 
 	var firstErr error
 	keep := func(err error) {
-		if err != nil && firstErr == nil {
+		// ENOENT 表示资源已被他人/自检/内核清理，幂等语义下不算失败。
+		if err != nil && !errors.Is(err, syscall.ENOENT) && firstErr == nil {
 			firstErr = err
 		}
 	}

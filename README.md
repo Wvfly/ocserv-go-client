@@ -219,6 +219,32 @@ govpn connect -s ... -u alice --password-stdin -D --token-file /etc/govpn/token
 Windows 无按源选路能力，global 类降级为主表默认路由 + 网关/LAN/SSH 对端例外，
 页面标注无法完全保护 SSH 回包，请仅在物理控制台旁操作。
 
+### Linux 断网急救（含进程存活但断网）
+
+策略切换后若 SSH 连不上，优先在**本机控制台**执行：
+
+```bash
+govpn rescue                 # 进程已退出时：按诊断快照精确清理残留 rule/table/路由
+govpn rescue --force         # 进程还活着但网络已断：强制清理（会断开当前连接，风险自负）
+```
+
+`rescue` 只删本项目专用资源（table 100/101、快照记下的 /32 源 rule），
+主表默认路由永不删除；默认拒绝在进程存活时执行以保护活跃连接，`--force` 需用户显式确认。
+
+**不依赖新二进制的手工恢复**（当前这台断网机器立即可用；在物理控制台执行）：
+
+```bash
+# 按现场 ip rule show 中的实际 IP 替换；下面示例对应 192.168.146.129（物理 IP）/ 172.25.7.186（TUN IP）
+ip rule del from 192.168.146.129/32 table 100 priority 100
+ip rule del from 172.25.7.186/32 table 101 priority 101
+ip route flush table 100
+ip route flush table 101
+```
+
+以上命令只删除本项目专用的 rule 与独立路由表，不触碰 main 表默认路由和他人规则，安全幂等。
+执行后用 `ip rule show`、`ip route get 8.8.8.8 from 192.168.146.129` 复核：
+后者应仍返回 `dev ens33 via <物理网关>`（即 SSH 回包出口未被隧道劫持）。
+
 ### 服务化骨架
 
 govpn service install/start/stop/run 已注册但为 P1 骨架：非 Windows 返回平台不支持提示，

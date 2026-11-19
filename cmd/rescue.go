@@ -28,6 +28,10 @@ var (
 	rescueReadSnapshot = diagnostics.ReadLastRecord
 )
 
+// rescueForce 是 --force 开关：进程存活但网络已断时，允许按快照强制清理。
+// 由 cobra flag 绑定；直接调用 runRescue 的单测可显式设置（见 rescue_test.go）。
+var rescueForce bool
+
 // rescueCmd 是断网一键回滚子命令。
 var rescueCmd = &cobra.Command{
 	Use:   "rescue",
@@ -38,8 +42,21 @@ var rescueCmd = &cobra.Command{
 		"  2) 清理本项目专用 table 100/101 的路由；\n" +
 		"  3) 按快照记录的 CIDR+网关删除主表残留例外路由（默认路由永不删除）；\n" +
 		"  4) 清除残留 state 文件。\n" +
-		"命令幂等，可重复执行；删不到的项目只告警，绝不误删他人路由。",
+		"进程存活但断网（SSH 已连不上、控制台仍可操作）时用 `govpn rescue --force`：\n" +
+		"强制模式会按快照精确清理并断开当前连接，风险由使用者自行承担；\n" +
+		"默认行为仍然是拒绝执行以保护活跃连接，请先尝试 `govpn disconnect`。\n" +
+		"命令幂等，可重复执行；删不到的项目只告警，绝不误删他人路由。\n" +
+		"不依赖新二进制的现场恢复命令（只删本项目专用 rule/table，不动 main 默认路由）：\n" +
+		"  ip rule del from <物理IP>/32 table 100 priority 100\n" +
+		"  ip rule del from <TUN IP>/32 table 101 priority 101\n" +
+		"  ip route flush table 100\n" +
+		"  ip route flush table 101",
 	RunE: runRescue,
+}
+
+func init() {
+	rescueCmd.Flags().BoolVar(&rescueForce, "force", false,
+		"进程存活但已断网时强制按快照清理残留（会断开当前连接，风险自负）；进程存活但网络正常时请先用 disconnect")
 }
 
 // runRescue 执行一键回滚，逐步打印中文结果。
@@ -47,14 +64,19 @@ func runRescue(cmd *cobra.Command, args []string) error {
 	fmt.Println("== govpn rescue：开始清理异常退出残留 ==")
 
 	// 1) 读取状态并确认连接进程确实不在运行；存活时拒绝清理，避免破坏活跃连接。
+	//    显式 --force 时放开：用户已确认“进程活着但网断了”，自行承担断连风险。
 	st, err := rescueStateLoad()
 	if err != nil {
 		fmt.Println("状态文件不可用（当前可能未连接）；继续按诊断快照尝试清理。")
 	} else {
 		aliveState, checkErr := rescueCheckProcess(st.PID)
 		if checkErr == nil && processalive.IsAlive(aliveState) {
-			return fmt.Errorf("rescue: 连接进程 PID %d 仍在运行（%s），请先执行 govpn disconnect；"+
-				"rescue 不会破坏活跃连接", st.PID, aliveState.String())
+			if !rescueForce {
+				return fmt.Errorf("rescue: 连接进程 PID %d 仍在运行（%s），请先执行 govpn disconnect；"+
+					"rescue 不会破坏活跃连接（进程活着但已断网时用 govpn rescue --force）", st.PID, aliveState.String())
+			}
+			fmt.Printf("警告: 连接进程 PID %d 仍在运行（%s），--force 已指定：强制清理会断开当前连接！\n",
+				st.PID, aliveState.String())
 		}
 		fmt.Printf("状态文件记录 PID %d：%s\n", st.PID, aliveState.String())
 	}

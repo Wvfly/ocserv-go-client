@@ -47,7 +47,8 @@ func setupRescueEnv(t *testing.T, pid int, dead bool, snap *diagnostics.PlanSnap
 		Removed:  []string{"已删除 ip rule: from 192.168.146.30/32 lookup 100 priority 100"},
 		Warnings: []string{"主表残留路由 10.0.0.0/8 未找到或已清理（无需处理）"},
 	}}
-	origCleaner, origCheck := rescueCleaner, rescueCheckProcess
+	origCleaner, origCheck, origForce := rescueCleaner, rescueCheckProcess, rescueForce
+	rescueForce = false // 防止其它用例的 --force 状态泄漏
 	rescueCleaner = func() (platform.ResidualCleaner, bool) { return fake, true }
 	rescueCheckProcess = func(int) (processalive.State, error) {
 		if dead {
@@ -58,6 +59,7 @@ func setupRescueEnv(t *testing.T, pid int, dead bool, snap *diagnostics.PlanSnap
 	t.Cleanup(func() {
 		rescueCleaner = origCleaner
 		rescueCheckProcess = origCheck
+		rescueForce = origForce
 	})
 	return fake
 }
@@ -130,6 +132,45 @@ func TestRescueAliveProcessRefuses(t *testing.T) {
 	}
 	if !state.Exists() {
 		t.Fatal("拒绝执行时不得清除状态文件")
+	}
+}
+
+// TestRescueForceAllowsLiveProcessCleanup 验证 --force 的“进程活着但断网”场景：
+// 显式强制时按快照清理、清 state，并打印断连风险告警；默认行为仍由上一个测试覆盖。
+func TestRescueForceAllowsLiveProcessCleanup(t *testing.T) {
+	snap := &diagnostics.PlanSnapshot{
+		Mode:  "global_exclude_lan",
+		Rules: []diagnostics.RuleSpec{{SrcCIDR: "192.168.146.129/32", Table: 100, Priority: 100}},
+	}
+	fake := setupRescueEnv(t, 3526, false, snap)
+	rescueForce = true
+
+	out := captureCommandStdout(t, func() {
+		if err := runRescue(&cobra.Command{}, nil); err != nil {
+			t.Fatalf("--force rescue 失败: %v", err)
+		}
+	})
+	if fake.calls != 1 || fake.snap == nil || len(fake.snap.Rules) != 1 {
+		t.Fatalf("--force 未按快照清理: calls=%d snap=%+v", fake.calls, fake.snap)
+	}
+	if state.Exists() {
+		t.Error("--force 清理后状态文件应被清除")
+	}
+	for _, token := range []string{"--force 已指定", "会断开当前连接", "已清理: 已删除 ip rule"} {
+		if !strings.Contains(out, token) {
+			t.Errorf("--force 输出缺少 %q: %s", token, out)
+		}
+	}
+}
+
+// TestRescueForceFlagRegistered 验证 cobra flag 已注册且帮助文本含使用指引。
+func TestRescueForceFlagRegistered(t *testing.T) {
+	flag := rescueCmd.Flags().Lookup("force")
+	if flag == nil {
+		t.Fatal("rescue 必须注册 --force 开关")
+	}
+	if !strings.Contains(rescueCmd.Long, "--force") || !strings.Contains(flag.Usage, "强制") {
+		t.Errorf("帮助文本需说明进程存活但断网时用 --force: long=%q usage=%q", rescueCmd.Long, flag.Usage)
 	}
 }
 

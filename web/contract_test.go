@@ -56,6 +56,7 @@ var requiredSnakeCaseFields = []string{
 	"policyView.mode",
 	"policyView.apply_status",
 	"policyView.rules",
+	"policyView.lan_excludes",
 	"r.cidr",
 	"r.via",
 	"r.origin",

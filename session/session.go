@@ -207,7 +207,11 @@ func (s *Session) policyView() model.PolicyViewDTO {
 		mode = s.cfg.RouteMode
 	}
 	if s.policyMgr == nil {
-		return model.PolicyViewDTO{Mode: mode, ApplyStatus: string(policy.StatusApplied)}
+		return model.PolicyViewDTO{
+			Mode:        mode,
+			ApplyStatus: string(policy.StatusApplied),
+			LANExcludes: policy.DefaultLANExcludes(),
+		}
 	}
 	v := s.policyMgr.Current()
 	rules := make([]model.RouteView, 0, len(v.Rules))
@@ -218,6 +222,7 @@ func (s *Session) policyView() model.PolicyViewDTO {
 		Mode:        string(v.Mode),
 		ApplyStatus: string(v.ApplyStatus),
 		Rules:       rules,
+		LANExcludes: append([]string(nil), v.LANExcludes...),
 	}
 }
 
@@ -265,6 +270,26 @@ func (s *Session) DelRoute(ctx context.Context, cidr string) model.ApplyResultDT
 		return model.ApplyResultDTO{Status: string(policy.StatusFailed), Message: "策略管理器尚未初始化"}
 	}
 	res := s.policyMgr.DelRoute(ctx, cidr)
+	s.publishSnapshot(true)
+	return model.ApplyResultDTO{Status: string(res.Status), Message: res.Message, NeedReconnect: res.NeedReconnect}
+}
+
+// AddLANExclude 增加 LAN 例外（走物理网关），委派 PolicyManager 后刷新快照。
+func (s *Session) AddLANExclude(ctx context.Context, cidr string) model.ApplyResultDTO {
+	if s.policyMgr == nil {
+		return model.ApplyResultDTO{Status: string(policy.StatusFailed), Message: "策略管理器尚未初始化"}
+	}
+	res := s.policyMgr.AddLANExclude(ctx, cidr)
+	s.publishSnapshot(true)
+	return model.ApplyResultDTO{Status: string(res.Status), Message: res.Message, NeedReconnect: res.NeedReconnect}
+}
+
+// DelLANExclude 删除 LAN 例外，委派 PolicyManager 后刷新快照。
+func (s *Session) DelLANExclude(ctx context.Context, cidr string) model.ApplyResultDTO {
+	if s.policyMgr == nil {
+		return model.ApplyResultDTO{Status: string(policy.StatusFailed), Message: "策略管理器尚未初始化"}
+	}
+	res := s.policyMgr.DelLANExclude(ctx, cidr)
 	s.publishSnapshot(true)
 	return model.ApplyResultDTO{Status: string(res.Status), Message: res.Message, NeedReconnect: res.NeedReconnect}
 }

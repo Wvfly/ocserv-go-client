@@ -27,6 +27,8 @@ type Controller interface {
 	ApplyPolicy(ctx context.Context, mode string, sshConfirmed bool) model.ApplyResultDTO
 	AddRoute(ctx context.Context, cidr string) model.ApplyResultDTO
 	DelRoute(ctx context.Context, cidr string) model.ApplyResultDTO
+	AddLANExclude(ctx context.Context, cidr string) model.ApplyResultDTO
+	DelLANExclude(ctx context.Context, cidr string) model.ApplyResultDTO
 }
 
 const (
@@ -79,6 +81,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/status", s.handleStatus)
 	mux.HandleFunc("/api/routes", s.handleRoutes)
 	mux.HandleFunc("/api/routes/", s.handleDelRoute)
+	mux.HandleFunc("/api/lan-excludes", s.handleLANExcludes)
+	mux.HandleFunc("/api/lan-excludes/", s.handleDelLANExclude)
 	mux.HandleFunc("/api/policy", s.handleApplyPolicy)
 	mux.HandleFunc("/api/apply", s.handleApply)
 	return mux
@@ -244,6 +248,58 @@ func (s *Server) handleDelRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result := s.controller.DelRoute(r.Context(), canonical)
+	writeEnvelope(w, http.StatusOK, result, result.Message)
+}
+
+// handleLANExcludes 分发 GET /api/lan-excludes（当前策略视图）与 POST（新增 LAN 例外）。
+func (s *Server) handleLANExcludes(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		s.handleGetRoutes(w, r)
+	case http.MethodPost:
+		s.handleAddLANExclude(w, r)
+	default:
+		w.Header().Set("Allow", "GET, POST")
+		fail(w, http.StatusMethodNotAllowed, "仅支持 GET/POST 方法")
+	}
+}
+
+// handleAddLANExclude 新增 LAN 例外；复用 validateRouteCIDR 拒绝 0.0.0.0/0 与 IPv6（H1 红线）。
+func (s *Server) handleAddLANExclude(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		CIDR string `json:"cidr"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		fail(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	canonical, err := validateRouteCIDR(req.CIDR)
+	if err != nil {
+		fail(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	result := s.controller.AddLANExclude(r.Context(), canonical)
+	writeEnvelope(w, http.StatusOK, result, result.Message)
+}
+
+// handleDelLANExclude 删除 LAN 例外；CIDR 在 URL 中转义传入。
+func (s *Server) handleDelLANExclude(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodDelete) {
+		return
+	}
+
+	raw := strings.TrimPrefix(r.URL.Path, "/api/lan-excludes/")
+	cidr, err := url.PathUnescape(raw)
+	if err != nil {
+		fail(w, http.StatusBadRequest, "CIDR URL 转义非法")
+		return
+	}
+	canonical, err := validateRouteCIDR(cidr)
+	if err != nil {
+		fail(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	result := s.controller.DelLANExclude(r.Context(), canonical)
 	writeEnvelope(w, http.StatusOK, result, result.Message)
 }
 

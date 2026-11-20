@@ -314,6 +314,53 @@ func (m *PolicyManager) DelRoute(ctx context.Context, cidr string) ApplyResult {
 	return m.failLocked(fmt.Sprintf("删除路由失败: 路由 %s 不存在", canonical))
 }
 
+// AddLANExclude 增加一个走物理网关的 LAN 例外网段，随后立即热应用。
+// 与 AddRoute（操作 Rules、Via=tun）不同，本方法操作 LANExcludes，
+// 由 BuildPlan 转换成钉住物理网关的 ExcludeRoutes，不产生默认路由。
+func (m *PolicyManager) AddLANExclude(ctx context.Context, cidr string) ApplyResult {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	canonical, err := canonicalCIDR(cidr)
+	if err != nil {
+		return m.failLocked(fmt.Sprintf("增加 LAN 例外失败: %v", err))
+	}
+	if IsDefaultV4(canonical) || isDefaultAny(canonical) {
+		return m.failLocked("增加 LAN 例外失败: LAN 例外不得为默认路由（请使用全局策略）")
+	}
+	next := clonePolicy(m.current)
+	for _, existing := range next.LANExcludes {
+		if existing == canonical {
+			return m.failLocked(fmt.Sprintf("增加 LAN 例外失败: LAN 例外 %s 已存在", canonical))
+		}
+	}
+	next.LANExcludes = append(next.LANExcludes, canonical)
+	return m.applyLocked(ctx, next)
+}
+
+// DelLANExclude 删除一个 LAN 例外网段，随后立即热应用（撤销对应的物理网关钉住路由）。
+func (m *PolicyManager) DelLANExclude(ctx context.Context, cidr string) ApplyResult {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	canonical, err := canonicalCIDR(cidr)
+	if err != nil {
+		return m.failLocked(fmt.Sprintf("删除 LAN 例外失败: %v", err))
+	}
+	if IsDefaultV4(canonical) || isDefaultAny(canonical) {
+		return m.failLocked("删除 LAN 例外失败: LAN 例外不得为默认路由")
+	}
+	next := clonePolicy(m.current)
+	for i, existing := range next.LANExcludes {
+		if existing != canonical {
+			continue
+		}
+		next.LANExcludes = append(next.LANExcludes[:i], next.LANExcludes[i+1:]...)
+		return m.applyLocked(ctx, next)
+	}
+	return m.failLocked(fmt.Sprintf("删除 LAN 例外失败: LAN 例外 %s 不存在", canonical))
+}
+
 // Current 返回当前策略视图（深拷贝，调用方修改不会污染内部状态）。
 func (m *PolicyManager) Current() PolicyView {
 	m.mu.Lock()

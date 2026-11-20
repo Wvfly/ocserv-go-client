@@ -249,6 +249,12 @@ func (sessionStubController) AddRoute(context.Context, string) model.ApplyResult
 func (sessionStubController) DelRoute(context.Context, string) model.ApplyResultDTO {
 	return model.ApplyResultDTO{Status: "applied"}
 }
+func (sessionStubController) AddLANExclude(context.Context, string) model.ApplyResultDTO {
+	return model.ApplyResultDTO{Status: "applied"}
+}
+func (sessionStubController) DelLANExclude(context.Context, string) model.ApplyResultDTO {
+	return model.ApplyResultDTO{Status: "applied"}
+}
 
 // TestSessionProviderWithoutConnect 验证连接前 Snapshot/Policy 安全返回零值，Controller 明确失败不 panic。
 func TestSessionProviderWithoutConnect(t *testing.T) {

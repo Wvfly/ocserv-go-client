@@ -228,7 +228,16 @@
   .del{background:transparent;border:1px solid transparent;color:var(--faint);cursor:pointer;
     font-size:12px;padding:3px 8px;border-radius:var(--radius-sm);transition:.15s}
   .del:hover{color:var(--red-d);background:var(--red-soft)}
+  .del:disabled{opacity:.4;cursor:not-allowed}
+  .del:disabled:hover{color:var(--faint);background:transparent}
   .empty{text-align:center;color:var(--faint);padding:28px 0;font-size:12.5px}
+
+  /* ---------- 局域网例外子区（global_exclude_lan 下走物理网关） ---------- */
+  .lan-sub{margin-top:18px;padding-top:16px;border-top:1px solid var(--border-soft)}
+  .lan-head{display:flex;align-items:baseline;gap:9px;margin-bottom:10px}
+  .lan-title{font-size:12.5px;font-weight:600;color:var(--text);position:relative;padding-left:12px}
+  .lan-title::before{content:"";position:absolute;left:0;top:50%;transform:translateY(-50%);
+    width:3px;height:12px;border-radius:2px;background:var(--teal)}
 
   /* ---------- add row ---------- */
   .addrow{display:flex;gap:10px;margin-top:14px;align-items:center;flex-wrap:wrap}
@@ -371,6 +380,29 @@
         <tbody id="routeBody"></tbody>
       </table>
     </div>
+
+    <!-- 局域网例外：global_exclude_lan 下钉物理网关的网段，可增删 -->
+    <div class="lan-sub">
+      <div class="lan-head">
+        <span class="lan-title">局域网例外</span>
+        <span class="card-sub">走物理网关 (GW)，可增删</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr>
+            <th style="width:46%">目的网段 (CIDR)</th>
+            <th style="width:32%">网关 / 出口</th>
+            <th style="width:22%">操作</th>
+          </tr></thead>
+          <tbody id="lanExcludeBody"></tbody>
+        </table>
+      </div>
+      <div class="addrow">
+        <input type="text" id="lanCidrInput" placeholder="切换至全局路由排除策略后可添加" disabled>
+        <button class="btn" id="lanAddBtn" disabled>添加局域网例外</button>
+      </div>
+    </div>
+
     <div class="addrow">
       <input type="text" id="cidrInput" placeholder="切换至自定义路由后可添加网段" disabled>
       <button class="btn" id="addBtn" disabled>添加路由</button>
@@ -411,6 +443,13 @@
   // 策略元数据仅为静态展示文案（键与 REST API 的 mode 严格一致：下划线）；
   // 所有连接状态、策略与路由数据均来自 /api/status 与 /api/routes，页面不保留模拟数据。
   const STRATEGIES = {
+    // 第一张卡：后端 mode 复用 global_exclude_lan，差异只在 LAN 例外可自定义增删。
+    global_exclude_custom: {
+      name:"全局路由排除自定义", desc:"全局走隧道，局域网例外可自定义增删",
+      ssh:"warn", sshText:"中高危", level:"warn",
+      note:"局域网例外走物理网关，SSH 来源需在例外列表内；可在下方「局域网例外」增删网段。",
+      applyMode:"global_exclude_lan"
+    },
     global: {
       name:"全局路由", desc:"全部流量经隧道转发（full tunnel）",
       ssh:"danger", sshText:"高危", level:"danger",
@@ -432,7 +471,7 @@
       note:"以服务端下发网段为起点叠加用户增删，不改动默认路由。"
     }
   };
-  const ORDER = ["global","global_exclude_lan","tunnel_only","custom"];
+  const ORDER = ["global_exclude_custom","global_exclude_lan","tunnel_only","custom"];
   const ORIGIN_LABEL = {
     server:{cls:"auto", text:"服务端下发"},
     user:{cls:"custom", text:"用户自定义"},
@@ -445,6 +484,9 @@
   let authEnabled = false;
   let status = null;                  // model.WebStatus
   let policyView = null;              // model.PolicyViewDTO
+  // 两张 global 卡共用 mode=global_exclude_lan：仅靠 mode 无法区分点击了哪张，
+  // 用内存变量记住最后一次点击的卡片；null 表示尚未点击，按 mode 回退高亮。
+  let selectedCard = null;
   let busy = false;
   let loginShown = false;
   let lastRX = null, lastTX = null, lastSample = 0;
@@ -519,6 +561,7 @@
       renderStrategies();
       renderNote();
       renderRules();
+      renderLANExcludes();
       renderActiveRoutes();
       sampleTraffic();
     }catch(e){
@@ -573,10 +616,13 @@
     const grid = $("strategyGrid");
     grid.innerHTML = "";
     const mode = policyView ? policyView.mode : (status && status.mode) || "tunnel_only";
+    // 两张 global 卡都提交 mode=global_exclude_lan，仅靠 mode 会同时点亮两张。
+    // 有点击记录时以 selectedCard 为准；否则以新卡作为该 mode 的唯一高亮代表。
+    const highlightKey = mode === "global_exclude_lan" ? "global_exclude_custom" : mode;
     ORDER.forEach(key=>{
       const s = STRATEGIES[key];
       const el = document.createElement("div");
-      el.className = "strategy" + (key === mode ? " active" : "");
+      el.className = "strategy" + (key === (selectedCard || highlightKey) ? " active" : "");
       el.innerHTML =
         '<div class="top"><span class="radio"></span><span class="name">'+s.name+'</span></div>'+
         '<div class="desc">'+s.desc+'</div>'+
@@ -588,7 +634,8 @@
 
   function renderNote(){
     const mode = policyView ? policyView.mode : (status && status.mode) || "tunnel_only";
-    const s = STRATEGIES[mode] || STRATEGIES.tunnel_only;
+    // 说明文字跟随当前选中的卡片，避免点了新卡却仍显示旧卡的提示。
+    const s = STRATEGIES[selectedCard] || STRATEGIES[mode] || STRATEGIES.tunnel_only;
     const note = $("strategyNote");
     note.className = "strategy-note " + s.level;
     $("noteText").textContent = s.note;
@@ -633,6 +680,38 @@
     updateAddControls();
   }
 
+  // 局域网例外明细：数据来自 PolicyViewDTO.lan_excludes（snake_case），
+  // 每一行都由 BuildPlan 下发成钉住物理网关的路由，出口列固定显示 GW。
+  function renderLANExcludes(){
+    const body = $("lanExcludeBody");
+    body.innerHTML = "";
+    const excludes = (policyView && policyView.lan_excludes) || [];
+    if(!excludes.length){
+      body.innerHTML = '<tr><td colspan="3" class="empty">暂无局域网例外</td></tr>';
+      return;
+    }
+    const editable = isLANEditable();
+    excludes.forEach(cidr=>{
+      const tr = document.createElement("tr");
+      tr.innerHTML =
+        '<td class="mono">'+escapeHtml(cidr)+'</td>'+
+        '<td>物理网卡 (GW)</td>'+
+        '<td><button class="del" title="删除该局域网例外" data-cidr="'+escapeHtml(cidr)+'"'+
+          (editable?'':' disabled')+'>删除</button></td>';
+      body.appendChild(tr);
+    });
+    body.querySelectorAll(".del").forEach(btn=>{
+      if(btn.disabled) return;
+      btn.addEventListener("click", ()=>{
+        const cidr = btn.getAttribute("data-cidr");
+        if(!cidr) return;
+        api("/api/lan-excludes/"+encodeURIComponent(cidr), {method:"DELETE"})
+          .then(()=>{ toast("已移除局域网例外 "+cidr); refreshAll(); })
+          .catch(e=>toast(e.message, true));
+      });
+    });
+  }
+
   function renderActiveRoutes(){
     const body = $("activeRouteBody");
     body.innerHTML = "";
@@ -673,16 +752,28 @@
   }
 
   function selectStrategy(key){
-    if(key === (policyView && policyView.mode)) return;
+    const s = STRATEGIES[key] || {};
+    // 新卡与旧卡共用后端 mode：提交用 applyMode，展示与确认仍按点击的卡片。
+    const applyMode = s.applyMode || key;
     if(!status || !status.connected){ toast("当前未连接，无法切换策略", true); return; }
+    // 即使 applyMode 与当前 mode 相同（两张 global 卡互点），也要切换高亮。
+    selectedCard = key;
+    renderStrategies(); renderNote();
+    if(applyMode === (policyView && policyView.mode)) return;
     let confirmed = true;
-    if(key === "global" || key === "global_exclude_lan"){
+    if(key === "global_exclude_custom" || applyMode === "global" || applyMode === "global_exclude_lan"){
       confirmed = window.confirm("高危：全局策略将改变默认路由。Linux 走策略路由保护 SSH 回包；Windows 为降级实现无法完全保护。确认继续？");
-      if(!confirmed) return;
+      if(!confirmed){ selectedCard = null; renderStrategies(); renderNote(); return; }
     }
-    api("/api/policy", {method:"POST", body:{mode:key, sshConfirmed:confirmed}})
-      .then(r=>{ toast("策略「"+STRATEGIES[key].name+"」已提交："+((r&&r.status)||"applied")); refreshAll(); })
+    api("/api/policy", {method:"POST", body:{mode:applyMode, sshConfirmed:confirmed}})
+      .then(r=>{ toast("策略「"+s.name+"」已提交："+((r&&r.status)||"applied")); refreshAll(); })
       .catch(e=>toast(e.message, true));
+  }
+
+  // LAN 例外仅在 global_exclude_lan 且已连接时可增删（其它策略下 BuildPlan 不下发）。
+  function isLANEditable(){
+    const mode = policyView ? policyView.mode : "";
+    return mode === "global_exclude_lan" && !!(status && status.connected);
   }
 
   function updateAddControls(){
@@ -694,6 +785,12 @@
     $("cidrInput").placeholder = isCustom
       ? "输入目的网段，如 10.20.0.0/16"
       : "切换至自定义路由后可添加网段";
+    const lanOn = isLANEditable();
+    $("lanCidrInput").disabled = !lanOn;
+    $("lanAddBtn").disabled = !lanOn;
+    $("lanCidrInput").placeholder = lanOn
+      ? "输入走物理网关的网段，如 192.168.88.0/24"
+      : "切换至全局路由排除策略后可添加";
   }
 
   function validCidr(v){
@@ -718,6 +815,24 @@
     }
     api("/api/routes", {method:"POST", body:{cidr:v}})
       .then(()=>{ input.value=""; toast("已添加 "+v); refreshAll(); })
+      .catch(e=>toast(e.message, true));
+  }
+
+  function addLANExclude(){
+    if(!isLANEditable()){ toast("请先切换至全局路由排除策略", true); return; }
+    const input = $("lanCidrInput");
+    const v = input.value.trim();
+    if(!validCidr(v)){
+      toast("CIDR 格式非法，请输入如 192.168.88.0/24", true);
+      input.focus();
+      return;
+    }
+    if(v === "0.0.0.0/0"){
+      toast("默认路由请使用全局策略，局域网例外不能为 0.0.0.0/0", true);
+      return;
+    }
+    api("/api/lan-excludes", {method:"POST", body:{cidr:v}})
+      .then(()=>{ input.value=""; toast("已添加局域网例外 "+v); refreshAll(); })
       .catch(e=>toast(e.message, true));
   }
 
@@ -878,6 +993,8 @@
   $("statusBadge").addEventListener("click", ()=>refreshAll()); // 点击徽标 = 立即刷新真实状态
   $("addBtn").addEventListener("click", addRoute);
   $("cidrInput").addEventListener("keydown", e=>{ if(e.key==="Enter") addRoute(); });
+  $("lanAddBtn").addEventListener("click", addLANExclude);
+  $("lanCidrInput").addEventListener("keydown", e=>{ if(e.key==="Enter") addLANExclude(); });
   $("applyBtn").addEventListener("click", apply);
 
   // ---- 初始化：先探测认证，再拉取真实数据；2s 轮询与架构 §3.3 一致 ----

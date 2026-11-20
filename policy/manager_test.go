@@ -206,6 +206,101 @@ func TestManagerAddAndDelRoute(t *testing.T) {
 	}
 }
 
+// TestManagerAddAndDelLANExclude 验证 LAN 例外增删：规范化、去重、默认路由红线、
+// 以及增删后热应用到物理网关路由（ExcludeRoutes 立即增删，走 physGW）。
+func TestManagerAddAndDelLANExclude(t *testing.T) {
+	exec := &fakeExecutor{cap: linuxFakeCap()}
+	mgr := NewManager(exec, managerSnapshot())
+
+	// 初始三段 RFC1918 默认 LAN 例外。
+	view := mgr.Current()
+	if len(view.LANExcludes) != len(DefaultLANExcludes()) {
+		t.Fatalf("初始 LAN 例外应为三段默认值: %+v", view.LANExcludes)
+	}
+	for _, want := range DefaultLANExcludes() {
+		found := false
+		for _, got := range view.LANExcludes {
+			if got == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("初始 LAN 例外缺少 %s: %+v", want, view.LANExcludes)
+		}
+	}
+
+	// 只有 global_exclude_lan 才会把 LANExcludes 下发成物理网关钉住路由。
+	if res := mgr.Apply(context.Background(), Policy{
+		Mode: ModeGlobalExcludeLAN, Rules: view.Rules, SSHConfirmed: true,
+	}); res.Status != StatusApplied {
+		t.Fatalf("切换到 global_exclude_lan 失败: %+v", res)
+	}
+
+	// 新增非默认网段：CIDR 规范化，且立即热应用为走物理网关的例外路由。
+	added := mgr.AddLANExclude(context.Background(), "192.168.88.1/24")
+	if added.Status != StatusApplied {
+		t.Fatalf("AddLANExclude 失败: %+v", added)
+	}
+	view = mgr.Current()
+	if len(view.LANExcludes) != 4 || view.LANExcludes[len(view.LANExcludes)-1] != "192.168.88.0/24" {
+		t.Fatalf("LAN 例外应追加规范化后的网段: %+v", view.LANExcludes)
+	}
+	plan := exec.plans[len(exec.plans)-1]
+	lanOnGW := false
+	for _, r := range plan.ExcludeRoutes {
+		if r.Dest.String() == "192.168.88.0/24" && r.Via.Equal(net.ParseIP("192.168.146.2")) {
+			lanOnGW = true
+		}
+	}
+	if !lanOnGW {
+		t.Fatalf("新增 LAN 例外必须热应用为走物理网关的 ExcludeRoutes: %+v", plan.ExcludeRoutes)
+	}
+
+	// 重复新增应失败，且不产生新的下发。
+	plansBefore := len(exec.plans)
+	dup := mgr.AddLANExclude(context.Background(), "192.168.88.0/24")
+	if dup.Status != StatusFailed || !strings.Contains(dup.Message, "已存在") {
+		t.Fatalf("重复新增 LAN 例外应失败: %+v", dup)
+	}
+	if len(exec.plans) != plansBefore {
+		t.Fatalf("失败的新增不得下发执行器: before=%d after=%d", plansBefore, len(exec.plans))
+	}
+
+	// LAN 例外不得为默认路由。
+	for _, bad := range []string{"0.0.0.0/0", "::/0"} {
+		res := mgr.AddLANExclude(context.Background(), bad)
+		if res.Status != StatusFailed || !strings.Contains(res.Message, "LAN 例外不得为默认路由") {
+			t.Errorf("AddLANExclude(%q) 应拒绝默认路由: %+v", bad, res)
+		}
+		res = mgr.DelLANExclude(context.Background(), bad)
+		if res.Status != StatusFailed || !strings.Contains(res.Message, "LAN 例外不得为默认路由") {
+			t.Errorf("DelLANExclude(%q) 应拒绝默认路由: %+v", bad, res)
+		}
+	}
+
+	// 删除成功：当前视图移除，热应用计划不再含该网段。
+	deleted := mgr.DelLANExclude(context.Background(), "192.168.88.0/24")
+	if deleted.Status != StatusApplied {
+		t.Fatalf("DelLANExclude 失败: %+v", deleted)
+	}
+	view = mgr.Current()
+	if len(view.LANExcludes) != 3 {
+		t.Fatalf("删除后 LAN 例外应回到三段: %+v", view.LANExcludes)
+	}
+	plan = exec.plans[len(exec.plans)-1]
+	for _, r := range plan.ExcludeRoutes {
+		if r.Dest.String() == "192.168.88.0/24" {
+			t.Fatalf("删除后热应用计划不应再含该 LAN 例外: %+v", plan.ExcludeRoutes)
+		}
+	}
+
+	// 删除不存在的网段失败。
+	missing := mgr.DelLANExclude(context.Background(), "172.20.0.0/16")
+	if missing.Status != StatusFailed || !strings.Contains(missing.Message, "不存在") {
+		t.Fatalf("删除不存在的 LAN 例外应失败: %+v", missing)
+	}
+}
+
 func TestManagerRejectsDefaultAndInvalidCIDR(t *testing.T) {
 	mgr := NewManager(&fakeExecutor{cap: linuxFakeCap()}, managerSnapshot())
 	for _, cidr := range []string{"0.0.0.0/0", "not-a-cidr", "  "} {

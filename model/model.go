@@ -73,6 +73,8 @@ type PolicyViewDTO struct {
 	Mode        string      `json:"mode"`
 	ApplyStatus string      `json:"apply_status"`
 	Rules       []RouteView `json:"rules"`
+	// LANExcludes 是 global_exclude_lan 策略下走物理网关的局域网例外网段。
+	LANExcludes []string `json:"lan_excludes"`
 }
 
 // APIEnvelope 是统一 API 响应包装：{code, data, message}，code=0 成功、非 0 失败，

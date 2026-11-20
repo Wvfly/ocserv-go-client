@@ -30,10 +30,12 @@ type applyCall struct {
 }
 
 type fakeController struct {
-	applies []applyCall
-	added   []string
-	deleted []string
-	result  model.ApplyResultDTO
+	applies    []applyCall
+	added      []string
+	deleted    []string
+	lanAdded   []string
+	lanDeleted []string
+	result     model.ApplyResultDTO
 }
 
 func (f *fakeController) ApplyPolicy(ctx context.Context, mode string, sshConfirmed bool) model.ApplyResultDTO {
@@ -52,6 +54,16 @@ func (f *fakeController) AddRoute(ctx context.Context, cidr string) model.ApplyR
 func (f *fakeController) DelRoute(ctx context.Context, cidr string) model.ApplyResultDTO {
 	f.deleted = append(f.deleted, cidr)
 	return model.ApplyResultDTO{Status: "applied", Message: "deleted " + cidr}
+}
+
+func (f *fakeController) AddLANExclude(ctx context.Context, cidr string) model.ApplyResultDTO {
+	f.lanAdded = append(f.lanAdded, cidr)
+	return model.ApplyResultDTO{Status: "applied", Message: "added lan " + cidr}
+}
+
+func (f *fakeController) DelLANExclude(ctx context.Context, cidr string) model.ApplyResultDTO {
+	f.lanDeleted = append(f.lanDeleted, cidr)
+	return model.ApplyResultDTO{Status: "applied", Message: "deleted lan " + cidr}
 }
 
 func newTestServer(t *testing.T, token string) (*Server, *fakeState, *fakeController) {
@@ -222,6 +234,71 @@ func TestRouteEndpoints(t *testing.T) {
 	rec = doRequest(t, srv.Handler(), http.MethodDelete, "/api/routes/0.0.0.0%2F0", "", "")
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("默认路由删除应被拦截, 实际 %d", rec.Code)
+	}
+}
+
+// TestLANExcludeEndpoints 验证 LAN 例外 GET/POST/DELETE 端点：CIDR 规范化、
+// 默认路由 400、URL 转义删除、以及 Controller 调用参数正确。
+func TestLANExcludeEndpoints(t *testing.T) {
+	srv, _, ctl := newTestServer(t, "")
+
+	// GET 返回完整策略视图（含 lan_excludes 字段，供页面单独拉取）。
+	rec := doRequest(t, srv.Handler(), http.MethodGet, "/api/lan-excludes", "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/lan-excludes = %d: %s", rec.Code, rec.Body.String())
+	}
+	data, _ := json.Marshal(decodeEnvelope(t, rec).Data)
+	if !strings.Contains(string(data), `"lan_excludes"`) {
+		t.Errorf("GET 视图应含 lan_excludes 字段: %s", data)
+	}
+
+	// POST 规范化非规范 CIDR。
+	rec = doRequest(t, srv.Handler(), http.MethodPost, "/api/lan-excludes", `{"cidr":"192.168.88.1/24"}`, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST 合法 CIDR = %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(ctl.lanAdded) != 1 || ctl.lanAdded[0] != "192.168.88.0/24" {
+		t.Errorf("LAN 例外 CIDR 未规范化: %+v", ctl.lanAdded)
+	}
+
+	// 默认路由 / IPv6 / 非法 CIDR 一律 400，不得调用 Controller。
+	lanAddedBefore := len(ctl.lanAdded)
+	for _, bad := range []string{`{"cidr":"0.0.0.0/0"}`, `{"cidr":"::/0"}`, `{"cidr":"not-a-cidr"}`, `{"cidr":""}`} {
+		rec = doRequest(t, srv.Handler(), http.MethodPost, "/api/lan-excludes", bad, "")
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("POST %s 应 400, 实际 %d", bad, rec.Code)
+		}
+		if env := decodeEnvelope(t, rec); env.Code == 0 || env.Message == "" {
+			t.Errorf("错误信封异常: %+v", env)
+		}
+	}
+	if len(ctl.lanAdded) != lanAddedBefore {
+		t.Errorf("非法 CIDR 不应调用 Controller: %+v", ctl.lanAdded)
+	}
+
+	// DELETE URL 转义的 CIDR。
+	escaped := url.PathEscape("10.20.5.0/24")
+	rec = doRequest(t, srv.Handler(), http.MethodDelete, "/api/lan-excludes/"+escaped, "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("DELETE = %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(ctl.lanDeleted) != 1 || ctl.lanDeleted[0] != "10.20.5.0/24" {
+		t.Errorf("DelLANExclude 参数异常: %+v", ctl.lanDeleted)
+	}
+
+	// DELETE 默认路由必须 400。
+	rec = doRequest(t, srv.Handler(), http.MethodDelete, "/api/lan-excludes/0.0.0.0%2F0", "", "")
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("默认路由删除应被拦截, 实际 %d", rec.Code)
+	}
+	if len(ctl.lanDeleted) != 1 {
+		t.Errorf("默认路由删除不应调用 Controller: %+v", ctl.lanDeleted)
+	}
+
+	// 错误方法返回 405。
+	rec = doRequest(t, srv.Handler(), http.MethodPut, "/api/lan-excludes", "", "")
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("PUT /api/lan-excludes 应 405, 实际 %d", rec.Code)
 	}
 }
 

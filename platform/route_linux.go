@@ -744,7 +744,7 @@ func (p *linuxPlatform) ApplyPlan(plan *RoutePlan) error {
 	if plan == nil {
 		return fmt.Errorf("策略路由: 计划为空")
 	}
-	if plan.UsePolicyRouting && plan.RequestedMode != ModeGlobal && plan.RequestedMode != ModeGlobalExcludeLAN {
+	if plan.UsePolicyRouting && plan.RequestedMode != ModeGlobal && !isExcludeGlobalMode(plan.RequestedMode) {
 		return fmt.Errorf("策略路由: 非 global 策略 %q 不得启用策略路由（SSH 红线）", plan.RequestedMode)
 	}
 
@@ -777,10 +777,14 @@ func (p *linuxPlatform) ApplyPlan(plan *RoutePlan) error {
 		// 先加后删的差集保护（与 Windows route_windows.go 同语义）：
 		// 未变化的 LAN 例外/服务端 /32/隧道网段若因 EEXIST 从上份 state 精确认领，
 		// 必须跳过删除；否则重复 apply 或只增删一条例外会误删其余仍在使用的路由。
+		// 建连期保底路由保护：差集中若含 AddRoutes 成功登记、且当前计划仍需的
+		// 隧道网段，必须豁免删除（用户红线：保底路由切到任何策略都不能删）。
+		// 判据是完整身份 + 当前仍需，用户自建同 CIDR / 已删网段均不豁免。
 		stale := &routeExecutionState{
-			routes: stateRouteDifference(old.routes, state.routes),
-			rules:  stateRuleDifference(old.rules, state.rules),
-			ctx:    old.ctx,
+			routes: filterProtectedNetlinkRoutes(
+				stateRouteDifference(old.routes, state.routes), p.addedRoute, planNeededCIDRs(plan)),
+			rules: stateRuleDifference(old.rules, state.rules),
+			ctx:   old.ctx,
 		}
 		if len(stale.routes) > 0 || len(stale.rules) > 0 {
 			if err := p.clearState(stale); err != nil {

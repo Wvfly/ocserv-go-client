@@ -199,12 +199,12 @@ func (s *Server) handleApplyPolicy(w http.ResponseWriter, r *http.Request) {
 	}
 	mode := strings.ToLower(strings.TrimSpace(req.Mode))
 	switch mode {
-	case ModeGlobal, ModeGlobalExcludeLAN, ModeTunnelOnly, ModeCustom:
+	case ModeGlobal, ModeGlobalExcludeLAN, ModeGlobalExcludeCustom, ModeTunnelOnly, ModeCustom:
 	default:
 		fail(w, http.StatusBadRequest, fmt.Sprintf("未知路由策略 %q", req.Mode))
 		return
 	}
-	if (mode == ModeGlobal || mode == ModeGlobalExcludeLAN) && !req.SSHConfirmed {
+	if isGlobalishMode(mode) && !req.SSHConfirmed {
 		fail(w, http.StatusBadRequest, "高危全局策略必须确认 SSH 回包保护（sshConfirmed=true）")
 		return
 	}
@@ -340,8 +340,14 @@ func validateRouteCIDR(raw string) (string, error) {
 
 // 四种策略字符串（与 config/policy 常量一致，web 不 import 业务包）。
 const (
-	ModeGlobal           = "global"
-	ModeGlobalExcludeLAN = "global_exclude_lan"
-	ModeTunnelOnly       = "tunnel_only"
-	ModeCustom           = "custom"
+	ModeGlobal              = "global"
+	ModeGlobalExcludeLAN    = "global_exclude_lan"
+	ModeGlobalExcludeCustom = "global_exclude_custom"
+	ModeTunnelOnly          = "tunnel_only"
+	ModeCustom              = "custom"
 )
+
+// isGlobalishMode 判断是否需要 SSH 高危二次确认的 global 类策略。
+func isGlobalishMode(mode string) bool {
+	return mode == ModeGlobal || mode == ModeGlobalExcludeLAN || mode == ModeGlobalExcludeCustom
+}

@@ -23,11 +23,19 @@ import (
 // 策略模式字符串常量。platform 不能 import policy（会成环），
 // 这里的取值与 policy.RouteMode 的常量严格一致；policy 侧传入 string(p.Mode) 即可。
 const (
-	ModeGlobal           = "global"
-	ModeGlobalExcludeLAN = "global_exclude_lan"
-	ModeTunnelOnly       = "tunnel_only"
-	ModeCustom           = "custom"
+	ModeGlobal              = "global"
+	ModeGlobalExcludeLAN    = "global_exclude_lan"
+	ModeGlobalExcludeCustom = "global_exclude_custom"
+	ModeTunnelOnly          = "tunnel_only"
+	ModeCustom              = "custom"
 )
+
+// isExcludeGlobalMode 判断是否为「全局 + LAN 例外」语义的 global 类策略。
+// 固定版（global_exclude_lan）与自定义版（global_exclude_custom）下游下发语义
+// 完全一致（LAN 例外钉物理网关），区别只在后端 policy 层是否允许编辑 LANExcludes。
+func isExcludeGlobalMode(mode string) bool {
+	return mode == ModeGlobalExcludeLAN || mode == ModeGlobalExcludeCustom
+}
 
 // 策略路由 table / rule 优先级约定（ARCHITECTURE_WEBUI §4.3）。
 // 仅供历史 PBR 分支与崩溃残留清理使用；Linux global 类新版方案不再下发这些规则。
@@ -128,7 +136,7 @@ func BuildPlan(mode string, serverRoutes, userRoutes []model.Route,
 	effective := requested
 	unknownMode := false
 	switch effective {
-	case ModeGlobal, ModeGlobalExcludeLAN, ModeTunnelOnly, ModeCustom:
+	case ModeGlobal, ModeGlobalExcludeLAN, ModeGlobalExcludeCustom, ModeTunnelOnly, ModeCustom:
 	default:
 		// 未知策略视为高危输入：安全降级，绝不放行任何默认路由。
 		effective = ModeTunnelOnly
@@ -136,7 +144,7 @@ func BuildPlan(mode string, serverRoutes, userRoutes []model.Route,
 	}
 
 	plan := RoutePlan{RequestedMode: requested}
-	globalish := effective == ModeGlobal || effective == ModeGlobalExcludeLAN
+	globalish := effective == ModeGlobal || isExcludeGlobalMode(effective)
 
 	// 合并路由：用户优先、按 CIDR 去重、过滤非法与默认路由。
 	// 这一步是所有分支的共同防线——0.0.0.0/0 永不进入具体网段集合。
@@ -188,13 +196,13 @@ func BuildPlan(mode string, serverRoutes, userRoutes []model.Route,
 		// 默认路由只放独立隧道表，主表默认路由保持不动 → SSH 回包不受影响。
 		def := defaultRouteV4()
 		plan.PolicyTableRoutes = append([]model.Route{def}, merged...)
-		if effective == ModeGlobalExcludeLAN {
+		if isExcludeGlobalMode(effective) {
 			excludes := buildLANExcludeRoutes(lanExcludes, physGW)
 			plan.ExcludeRoutes = excludes
 			plan.ExceptionRoutes = append([]model.Route(nil), excludes...)
 		}
-		if effective == ModeGlobalExcludeLAN {
-			plan.Reason = "global_exclude_lan：按源选路（tunIP→table 101 含默认路由，physIP→table 100 走原网关），" +
+		if isExcludeGlobalMode(effective) {
+			plan.Reason = effective + "：按源选路（tunIP→table 101 含默认路由，physIP→table 100 走原网关），" +
 				"LAN 段主表钉住；SSH 回包源=物理 IP 永不进隧道，可热切换"
 		} else {
 			plan.Reason = "global：按源选路（tunIP→table 101 含默认路由，physIP→table 100 走原网关），" +
@@ -207,7 +215,7 @@ func BuildPlan(mode string, serverRoutes, userRoutes []model.Route,
 	plan.DefaultRoute = defaultRouteV4Ptr()
 	plan.TunnelRoutes = merged
 	plan.NeedReconnect = true
-	if effective == ModeGlobalExcludeLAN {
+	if isExcludeGlobalMode(effective) {
 		excludes := buildLANExcludeRoutes(lanExcludes, physGW)
 		plan.ExcludeRoutes = excludes
 		plan.ExceptionRoutes = append([]model.Route(nil), excludes...)

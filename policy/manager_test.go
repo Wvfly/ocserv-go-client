@@ -229,11 +229,12 @@ func TestManagerAddAndDelLANExclude(t *testing.T) {
 		}
 	}
 
-	// 只有 global_exclude_lan 才会把 LANExcludes 下发成物理网关钉住路由。
+	// 只有 global 类策略才会把 LANExcludes 下发成物理网关钉住路由；
+	// 增删操作只允许在自定义版 global_exclude_custom 下进行。
 	if res := mgr.Apply(context.Background(), Policy{
-		Mode: ModeGlobalExcludeLAN, Rules: view.Rules, SSHConfirmed: true,
+		Mode: ModeGlobalExcludeCustom, Rules: view.Rules, SSHConfirmed: true,
 	}); res.Status != StatusApplied {
-		t.Fatalf("切换到 global_exclude_lan 失败: %+v", res)
+		t.Fatalf("切换到 global_exclude_custom 失败: %+v", res)
 	}
 
 	// 新增非默认网段：CIDR 规范化，且立即热应用为走物理网关的例外路由。
@@ -315,27 +316,27 @@ func TestManagerAddAndDelLANExclude(t *testing.T) {
 	}
 }
 
-// TestManagerLANExcludeModeGuard 守护 P1：非 global 策略下增删 LAN 例外会触发
-// ApplyPlan 的 clearState(old)，撤销既有保护并 restoreRpFilter。必须在入口拒绝，
-// 且不得产生任何新的下发。
+// TestManagerLANExcludeModeGuard 守护 P1：只有自定义版 global_exclude_custom
+// 可增删 LAN 例外；固定版 global_exclude_lan（三段固定）与非 global 策略
+// 必须在入口拒绝，且不得产生任何新的下发。
 func TestManagerLANExcludeModeGuard(t *testing.T) {
 	exec := &fakeExecutor{cap: linuxFakeCap()}
 	mgr := NewManager(exec, managerSnapshot()) // RouteMode 为空 → tunnel_only
 
-	for _, mode := range []RouteMode{ModeTunnelOnly, ModeCustom} {
+	for _, mode := range []RouteMode{ModeTunnelOnly, ModeCustom, ModeGlobalExcludeLAN} {
 		if mode != ModeTunnelOnly {
-			res := mgr.Apply(context.Background(), Policy{Mode: mode})
+			res := mgr.Apply(context.Background(), Policy{Mode: mode, SSHConfirmed: true})
 			if res.Status != StatusApplied {
 				t.Fatalf("切到 %s 失败: %+v", mode, res)
 			}
 		}
 		plansBefore := len(exec.plans)
 		add := mgr.AddLANExclude(context.Background(), "192.168.88.0/24")
-		if add.Status != StatusFailed || !strings.Contains(add.Message, "仅在全局排除策略下可编辑局域网例外") {
+		if add.Status != StatusFailed || !strings.Contains(add.Message, "仅「全局路由排除自定义」可编辑局域网例外") {
 			t.Errorf("%s: AddLANExclude 应被拒绝, 实际 %+v", mode, add)
 		}
 		del := mgr.DelLANExclude(context.Background(), "10.0.0.0/8")
-		if del.Status != StatusFailed || !strings.Contains(del.Message, "仅在全局排除策略下可编辑局域网例外") {
+		if del.Status != StatusFailed || !strings.Contains(del.Message, "仅「全局路由排除自定义」可编辑局域网例外") {
 			t.Errorf("%s: DelLANExclude 应被拒绝, 实际 %+v", mode, del)
 		}
 		if len(exec.plans) != plansBefore {

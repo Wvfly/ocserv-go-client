@@ -18,10 +18,11 @@ import (
 type RouteMode string
 
 const (
-	ModeGlobal           RouteMode = "global"
-	ModeGlobalExcludeLAN RouteMode = "global_exclude_lan"
-	ModeTunnelOnly       RouteMode = "tunnel_only"
-	ModeCustom           RouteMode = "custom"
+	ModeGlobal              RouteMode = "global"
+	ModeGlobalExcludeLAN    RouteMode = "global_exclude_lan"
+	ModeGlobalExcludeCustom RouteMode = "global_exclude_custom"
+	ModeTunnelOnly          RouteMode = "tunnel_only"
+	ModeCustom              RouteMode = "custom"
 )
 
 // RouteRule.Via 的合法取值。
@@ -80,16 +81,25 @@ func ParseMode(s string) (RouteMode, error) {
 		return ModeTunnelOnly, nil
 	}
 	switch mode {
-	case ModeGlobal, ModeGlobalExcludeLAN, ModeTunnelOnly, ModeCustom:
+	case ModeGlobal, ModeGlobalExcludeLAN, ModeGlobalExcludeCustom, ModeTunnelOnly, ModeCustom:
 		return mode, nil
 	default:
-		return ModeTunnelOnly, fmt.Errorf("策略解析: 不支持的路由策略 %q（仅支持 global/global_exclude_lan/tunnel_only/custom）", s)
+		return ModeTunnelOnly, fmt.Errorf("策略解析: 不支持的路由策略 %q（仅支持 global/global_exclude_lan/global_exclude_custom/tunnel_only/custom）", s)
 	}
 }
 
-// IsGlobalMode 判断是否为 global 类高危策略（需要 SSH 二次确认）。
+// IsGlobalMode 判断是否为 global 类高危策略（需要 SSH 二次确认、可下发默认路由）。
+// 固定版 global_exclude_lan 与自定义版 global_exclude_custom 都是 global 类，
+// 差异仅在 LAN 例外是否可编辑（见 IsLANEditableMode）。
 func IsGlobalMode(mode RouteMode) bool {
-	return mode == ModeGlobal || mode == ModeGlobalExcludeLAN
+	return mode == ModeGlobal || mode == ModeGlobalExcludeLAN || mode == ModeGlobalExcludeCustom
+}
+
+// IsLANEditableMode 判断是否允许增删 LAN 例外网段。
+// 固定版 global_exclude_lan 的 RFC1918 三段由系统固定、不可编辑；
+// 只有自定义版 global_exclude_custom 允许用户在页面上增删例外。
+func IsLANEditableMode(mode RouteMode) bool {
+	return mode == ModeGlobalExcludeCustom
 }
 
 // DefaultLANExcludes 返回 RFC1918 三段默认 LAN 例外清单。

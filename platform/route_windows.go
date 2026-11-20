@@ -212,6 +212,20 @@ func (p *windowsPlatform) addLANExcludeRouteReconciled(dest net.IPNet, iface, vi
 	return nil
 }
 
+// windowsBaselineID 从 routeSpec 提取严格身份，与无 build tag 的 baselineRouteID
+// 判据完全对齐：目标 CIDR + 网关 + 接口名三者全同才认作建连期保底路由。
+func windowsBaselineID(rs routeSpec) baselineRouteID {
+	if rs.Dest.IP == nil {
+		return baselineRouteID{}
+	}
+	return baselineRouteID{
+		CIDR:  rs.Dest.String(),
+		GW:    canonicalGW(rs.Via),
+		Iface: rs.OnInterface,
+		Table: "t0", // Windows routeSpec 无 table 字段，统一视作主表
+	}
+}
+
 // recordWarnfAndLog 同时写入策略降级警告（供页面 partial 展示）与日志，避免两处遗漏。
 func (p *windowsPlatform) recordWarnfAndLog(format string, args ...any) {
 	p.recordWarning("%s", fmt.Sprintf(format, args...))
@@ -319,6 +333,16 @@ func (p *windowsPlatform) ApplyPlan(plan *RoutePlan) error {
 	//    仍在使用的全部路由，导致 route print 看不到任何路由。这里只删差集：
 	//    old 中凡是 added 已包含的三元组一律跳过，不删。
 	old := p.planRoutes()
+	// 建连期保底路由保护：按完整身份（CIDR+网关+接口）从 p.addedRoutes 精确匹配，
+	// 且仅当该 CIDR 仍被当前计划需要时豁免删除。用户自建同 CIDR 不同出口、
+	// 或用户已 DelRoute 删除的网段，身份/needed 任一不符仍照常删除。
+	baseline := make([]baselineRouteID, 0, len(p.addedRoutes))
+	for _, rs := range p.addedRoutes {
+		if id := windowsBaselineID(rs); id.valid() {
+			baseline = append(baseline, id)
+		}
+	}
+	needed := planNeededCIDRs(plan)
 	// 合并去重：避免同一条路由登记两份（副本会让 removeRouteSpec 连带删除）。
 	// 先显式复制 old，防止 append 复用其底层数组造成别名污染。
 	merged := append(append([]routeSpec(nil), old...), added...)
@@ -326,6 +350,10 @@ func (p *windowsPlatform) ApplyPlan(plan *RoutePlan) error {
 	for _, rs := range old {
 		// 差集保护：本次 added 仍在使用的路由绝不删除。
 		if containsRouteSpec(added, rs) {
+			continue
+		}
+		// 建连期保底路由：任何策略切换都不得删除。
+		if isProtectedBaseline(windowsBaselineID(rs), baseline, needed) {
 			continue
 		}
 		if err := p.deleteRouteSpec(rs); err != nil {

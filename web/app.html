@@ -232,7 +232,7 @@
   .del:disabled:hover{color:var(--faint);background:transparent}
   .empty{text-align:center;color:var(--faint);padding:28px 0;font-size:12.5px}
 
-  /* ---------- 局域网例外子区（global_exclude_lan 下走物理网关） ---------- */
+  /* ---------- 局域网例外子区（global 类两版均走物理网关） ---------- */
   .lan-sub{margin-top:18px;padding-top:16px;border-top:1px solid var(--border-soft)}
   .lan-head{display:flex;align-items:baseline;gap:9px;margin-bottom:10px}
   .lan-title{font-size:12.5px;font-weight:600;color:var(--text);position:relative;padding-left:12px}
@@ -381,7 +381,7 @@
       </table>
     </div>
 
-    <!-- 局域网例外：global_exclude_lan 下钉物理网关的网段，可增删 -->
+    <!-- 局域网例外：global 类两版均钉物理网关，仅自定义版可增删 -->
     <div class="lan-sub">
       <div class="lan-head">
         <span class="lan-title">局域网例外</span>
@@ -443,12 +443,12 @@
   // 策略元数据仅为静态展示文案（键与 REST API 的 mode 严格一致：下划线）；
   // 所有连接状态、策略与路由数据均来自 /api/status 与 /api/routes，页面不保留模拟数据。
   const STRATEGIES = {
-    // 第一张卡：后端 mode 复用 global_exclude_lan，差异只在 LAN 例外可自定义增删。
+    // 第一张卡：独立后端 mode=global_exclude_custom，LAN 例外可自定义增删；
+    // 第二张卡 global_exclude_lan 为固定版，三段 RFC1918 由后端强制重置、不可编辑。
     global_exclude_custom: {
       name:"全局路由排除自定义", desc:"全局走隧道，局域网例外可自定义增删",
       ssh:"warn", sshText:"中高危", level:"warn",
-      note:"局域网例外走物理网关，SSH 来源需在例外列表内；可在下方「局域网例外」增删网段。",
-      applyMode:"global_exclude_lan"
+      note:"局域网例外走物理网关，SSH 来源需在例外列表内；可在下方「局域网例外」增删网段，切回固定版将恢复默认三段。"
     },
     global: {
       name:"全局路由", desc:"全部流量经隧道转发（full tunnel）",
@@ -458,7 +458,7 @@
     global_exclude_lan: {
       name:"全局路由排除局域网", desc:"全局走隧道，局域网保留物理网卡",
       ssh:"warn", sshText:"中高危", level:"warn",
-      note:"局域网网段保留走物理网卡，SSH 来源需在例外列表内。"
+      note:"局域网网段保留走物理网卡，SSH 来源需在例外列表内。固定三段 RFC1918 不可编辑；如需增删请切换至「全局路由排除自定义」。"
     },
     tunnel_only: {
       name:"仅隧道路由", desc:"仅隧道网段走隧道，其余保持直连",
@@ -484,8 +484,8 @@
   let authEnabled = false;
   let status = null;                  // model.WebStatus
   let policyView = null;              // model.PolicyViewDTO
-  // 两张 global 卡共用 mode=global_exclude_lan：仅靠 mode 无法区分点击了哪张，
-  // 用内存变量记住最后一次点击的卡片；null 表示尚未点击，按 mode 回退高亮。
+  // 两张 global 卡现在是不同 mode；selectedCard 记住最后一次点击的卡片，
+  // 用于说明文字跟随点击卡片，null 时按 policyView.mode 回退。
   let selectedCard = null;
   let busy = false;
   let loginShown = false;
@@ -616,9 +616,8 @@
     const grid = $("strategyGrid");
     grid.innerHTML = "";
     const mode = policyView ? policyView.mode : (status && status.mode) || "tunnel_only";
-    // 两张 global 卡都提交 mode=global_exclude_lan，仅靠 mode 会同时点亮两张。
-    // 有点击记录时以 selectedCard 为准；否则以新卡作为该 mode 的唯一高亮代表。
-    const highlightKey = mode === "global_exclude_lan" ? "global_exclude_custom" : mode;
+    // 固定版/自定义版现在是不同 mode，各亮各的；有点击记录时以 selectedCard 为准。
+    const highlightKey = mode;
     ORDER.forEach(key=>{
       const s = STRATEGIES[key];
       const el = document.createElement("div");
@@ -757,15 +756,14 @@
 
   function selectStrategy(key){
     const s = STRATEGIES[key] || {};
-    // 新卡与旧卡共用后端 mode：提交用 applyMode，展示与确认仍按点击的卡片。
+    // 固定版/自定义版为独立 mode：applyMode 缺省即卡片 key，两张卡提交不同 mode。
     const applyMode = s.applyMode || key;
     if(!status || !status.connected){ toast("当前未连接，无法切换策略", true); return; }
-    // 即使 applyMode 与当前 mode 相同（两张 global 卡互点），也要切换高亮。
     selectedCard = key;
     renderStrategies(); renderNote();
     if(applyMode === (policyView && policyView.mode)) return;
     let confirmed = true;
-    if(key === "global_exclude_custom" || applyMode === "global" || applyMode === "global_exclude_lan"){
+    if(applyMode === "global" || applyMode === "global_exclude_lan" || applyMode === "global_exclude_custom"){
       confirmed = window.confirm("高危：全局策略将改变默认路由。Linux 走策略路由保护 SSH 回包；Windows 为降级实现无法完全保护。确认继续？");
       if(!confirmed){ selectedCard = null; renderStrategies(); renderNote(); return; }
     }
@@ -774,10 +772,10 @@
       .catch(e=>toast(e.message, true));
   }
 
-  // LAN 例外仅在 global_exclude_lan 且已连接时可增删（其它策略下 BuildPlan 不下发）。
+  // LAN 例外仅在「全局路由排除自定义」且已连接时可增删；固定版三段不可编辑。
   function isLANEditable(){
     const mode = policyView ? policyView.mode : "";
-    return mode === "global_exclude_lan" && !!(status && status.connected);
+    return mode === "global_exclude_custom" && !!(status && status.connected);
   }
 
   function updateAddControls(){

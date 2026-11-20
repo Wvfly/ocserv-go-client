@@ -11,15 +11,15 @@ import (
 )
 
 // TestLANExcludeUIWiring 断言页面完整接通 LAN 例外管理链路：
-// 新策略卡（含 applyMode 映射与 selectedCard 高亮）→ 增删 API → 表格/输入控件
-// → 从 policyView.lan_excludes（snake_case）渲染。
+// 自定义卡（独立 mode=global_exclude_custom）→ 增删 API → 表格/输入控件
+// → 从 policyView.lan_excludes（snake_case）渲染，固定版卡不可编辑。
 func TestLANExcludeUIWiring(t *testing.T) {
 	html := readAppHTML(t)
 	for _, want := range []string{
-		// 新卡片与 mode 复用
+		// 独立 mode：固定版与自定义版分卡提交
 		"global_exclude_custom",
 		"全局路由排除自定义",
-		`applyMode:"global_exclude_lan"`,
+		`mode === "global_exclude_custom" && !!(status && status.connected)`,
 		"selectedCard",
 		`const ORDER = ["global_exclude_custom","global_exclude_lan","tunnel_only","custom"]`,
 		// LAN 例外明细与新增控件
@@ -43,8 +43,7 @@ func TestLANExcludeUIWiring(t *testing.T) {
 		}
 	}
 
-	// 两张 global 卡共用同一 mode：高亮必须由 selectedCard 决定，
-	// 且 refreshAll() 必须一并刷新 LAN 例外表格（否则增删后页面不同步）。
+	// 高亮跟随 selectedCard / mode，且 refreshAll() 必须一并刷新 LAN 例外表格。
 	refresh := mustExtractFuncBody(t, html,
 		regexp.MustCompile(`function\s+refreshAll\s*\(\s*\)\s*\{`), "refreshAll")
 	if !strings.Contains(refresh, "renderLANExcludes()") {
@@ -53,14 +52,20 @@ func TestLANExcludeUIWiring(t *testing.T) {
 	render := mustExtractFuncBody(t, html,
 		regexp.MustCompile(`function\s+renderStrategies\s*\(\s*\)\s*\{`), "renderStrategies")
 	if !strings.Contains(render, "selectedCard") {
-		t.Error("renderStrategies() 未使用 selectedCard：两张 global 卡会同时高亮")
+		t.Error("renderStrategies() 未使用 selectedCard：点击卡片后高亮不会跟随")
 	}
 	selectFn := mustExtractFuncBody(t, html,
 		regexp.MustCompile(`function\s+selectStrategy\s*\(\s*key\s*\)\s*\{`), "selectStrategy")
 	if !strings.Contains(selectFn, "selectedCard = key") {
 		t.Error("selectStrategy() 未记录点击的卡片")
 	}
-	if !strings.Contains(selectFn, "applyMode") {
-		t.Error("selectStrategy() 未按 applyMode 提交，global_exclude_custom 无法复用 global_exclude_lan")
+	if !strings.Contains(selectFn, `applyMode === "global_exclude_custom"`) {
+		t.Error("selectStrategy() 未把自定义版视为高危策略（缺少 SSH 二次确认）")
+	}
+	// 固定版按钮在 renderLANExcludes 中必须禁用，防止误删固定三段。
+	lanRender := mustExtractFuncBody(t, html,
+		regexp.MustCompile(`function\s+renderLANExcludes\s*\(\s*\)\s*\{`), "renderLANExcludes")
+	if !strings.Contains(lanRender, "editable?'':' disabled'") {
+		t.Error("renderLANExcludes() 未按 isLANEditable 禁用固定版删除按钮")
 	}
 }

@@ -152,7 +152,13 @@ func (m *PolicyManager) applyLocked(ctx context.Context, p Policy) ApplyResult {
 	if err := ValidatePolicy(&next); err != nil {
 		return m.failLocked(err.Error())
 	}
-	if len(next.LANExcludes) == 0 {
+	// 固定版 global_exclude_lan：三段 RFC1918 由系统固定，每次应用（含从自定义版
+	// 切换回来）都强制重置为默认值，用户此前在自定义版删除的网段自动恢复。
+	// 自定义版 global_exclude_custom：保留用户增删的 LANExcludes，仅空列表回填默认，
+	// 避免一条例外都没有时内网/SSH 全部走隧道。
+	if next.Mode == ModeGlobalExcludeLAN {
+		next.LANExcludes = DefaultLANExcludes()
+	} else if len(next.LANExcludes) == 0 {
 		next.LANExcludes = DefaultLANExcludes()
 	}
 
@@ -321,8 +327,8 @@ func (m *PolicyManager) AddLANExclude(ctx context.Context, cidr string) ApplyRes
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if !IsGlobalMode(m.current.Mode) {
-		return m.failLocked("增加 LAN 例外失败: 仅在全局排除策略下可编辑局域网例外")
+	if !IsLANEditableMode(m.current.Mode) {
+		return m.failLocked("增加 LAN 例外失败: 仅「全局路由排除自定义」可编辑局域网例外（固定版三段 RFC1918 不可修改）")
 	}
 	canonical, err := canonicalCIDR(cidr)
 	if err != nil {
@@ -349,8 +355,8 @@ func (m *PolicyManager) DelLANExclude(ctx context.Context, cidr string) ApplyRes
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if !IsGlobalMode(m.current.Mode) {
-		return m.failLocked("删除 LAN 例外失败: 仅在全局排除策略下可编辑局域网例外")
+	if !IsLANEditableMode(m.current.Mode) {
+		return m.failLocked("删除 LAN 例外失败: 仅「全局路由排除自定义」可编辑局域网例外（固定版三段 RFC1918 不可修改）")
 	}
 	canonical, err := canonicalCIDR(cidr)
 	if err != nil {

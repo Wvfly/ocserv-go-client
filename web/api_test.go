@@ -176,6 +176,8 @@ func TestPolicyEndpoints(t *testing.T) {
 		{name: "custom uppercase", body: `{"mode":"CUSTOM"}`, want: 200, wantMode: ModeCustom},
 		{name: "global without confirmation", body: `{"mode":"global"}`, want: 400},
 		{name: "global with confirmation", body: `{"mode":"global","sshConfirmed":true}`, want: 200, wantMode: ModeGlobal},
+		{name: "custom LAN mode without confirmation", body: `{"mode":"global_exclude_custom"}`, want: 400},
+		{name: "custom LAN mode with confirmation", body: `{"mode":"global_exclude_custom","sshConfirmed":true}`, want: 200, wantMode: ModeGlobalExcludeCustom},
 		{name: "unknown mode", body: `{"mode":"magic"}`, want: 400},
 		{name: "bad json", body: `{oops`, want: 400},
 	}
@@ -194,11 +196,14 @@ func TestPolicyEndpoints(t *testing.T) {
 			}
 		})
 	}
-	if len(ctl.applies) != 3 {
-		t.Fatalf("Controller.ApplyPolicy 应被调用 3 次, 实际 %d", len(ctl.applies))
+	if len(ctl.applies) != 4 {
+		t.Fatalf("Controller.ApplyPolicy 应被调用 4 次, 实际 %d", len(ctl.applies))
 	}
 	if ctl.applies[2].mode != ModeGlobal || !ctl.applies[2].confirmed {
 		t.Errorf("global 调用参数异常: %+v", ctl.applies[2])
+	}
+	if ctl.applies[3].mode != ModeGlobalExcludeCustom || !ctl.applies[3].confirmed {
+		t.Errorf("global_exclude_custom 调用参数异常: %+v", ctl.applies[3])
 	}
 }
 

@@ -796,7 +796,30 @@
     const xt=["-60s","-45s","-30s","-15s","now"];
     buildAxes(G2, $("svgLatency"), $("chartLatency"), latencyTicks(G2.max), xt);
   }
+  // trafficTicks 按当前上限均分 4 档，生成与 latencyTicks 同风格的 Y 轴刻度。
+  function trafficTicks(max){
+    const q = max/4;
+    return [{v:max,label:String(max)},{v:q*3,label:String(q*3)},
+            {v:q*2,label:String(q*2)},{v:q,label:String(q)},{v:0,label:"0"}];
+  }
+  // ensureTrafficScale 在样本速率超过当前量程时按 8→16→32… 逐级抬高上限并重建刻度，
+  // 避免 py() 的 clamp 把高速率曲线削平到顶边。只升不降：窗口内仍有历史样本时缩小
+  // 量程会让旧点重新越界，反复伸缩也会造成刻度抖动。
+  function ensureTrafficScale(){
+    let peak = 0;
+    for(const v of down){ if(v > peak) peak = v; }
+    for(const v of up){ if(v > peak) peak = v; }
+    let max = G1.max;
+    // 上限 102400 Mbps（100Gbps）远超实测带宽，防止异常计数导致无限循环。
+    while(peak > max && max < 102400) max *= 2;
+    if(max === G1.max) return;
+    G1.max = max;
+    const xt=["-60s","-45s","-30s","-15s","now"];
+    buildAxes(G1, $("svgTraffic"), $("chartTraffic"), trafficTicks(G1.max), xt);
+  }
   function renderCharts(){
+    // 先按当前样本峰值扩容再画线，否则本轮高点仍会被 py() 削平到顶边。
+    ensureTrafficScale();
     $("lineDown").setAttribute("points", pts(G1,down));
     $("lineUp").setAttribute("points",   pts(G1,up));
     $("areaDown").setAttribute("points", area(G1,down));
@@ -813,8 +836,12 @@
     const rx = Number(status.rx_bytes)||0, tx = Number(status.tx_bytes)||0;
     if(lastRX !== null && now > lastSample){
       const dt = (now-lastSample)/1000;
-      const d = clamp((rx-lastRX)*8/1e6/dt, 0, G1.max);
-      const u = clamp((tx-lastTX)*8/1e6/dt, 0, G1.max);
+      // 采样阶段不截断上界：实测带宽可达 20M+，若在此把速率 clamp 到绘图量程
+      // （初始 8 Mbps），down/up 数组与 vDown/vUp 读数会被一起钉死在 8。
+      // 量程属于显示层职责，交给 ensureTrafficScale() 在绘制时扩容；
+      // 这里只用 Math.max(0, ...) 保住下界，防止计数器回退产生负速率。
+      const d = Math.max(0, (rx-lastRX)*8/1e6/dt);
+      const u = Math.max(0, (tx-lastTX)*8/1e6/dt);
       down.push(d); up.push(u);
       if(down.length>MAXPTS) down.shift();
       if(up.length>MAXPTS) up.shift();
@@ -840,10 +867,9 @@
   }
   function initCharts(){
     const xt=["-60s","-45s","-30s","-15s","now"];
-    buildAxes(G1, $("svgTraffic"), $("chartTraffic"),
-      [{v:8,label:"8"},{v:6,label:"6"},{v:4,label:"4"},{v:2,label:"2"},{v:0,label:"0"}], xt);
-    buildAxes(G2, $("svgLatency"), $("chartLatency"),
-      [{v:80,label:"80"},{v:60,label:"60"},{v:40,label:"40"},{v:20,label:"20"},{v:0,label:"0"}], xt);
+    // 初始刻度由刻度函数按量程生成，与自适应扩容后的刻度保持同一来源与风格。
+    buildAxes(G1, $("svgTraffic"), $("chartTraffic"), trafficTicks(G1.max), xt);
+    buildAxes(G2, $("svgLatency"), $("chartLatency"), latencyTicks(G2.max), xt);
     renderCharts();
     setChartsFrozen(true);
   }

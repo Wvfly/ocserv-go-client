@@ -95,3 +95,119 @@ func TestLatencyChartUsesLiveDPDRTT(t *testing.T) {
 		t.Error("app.html 仍保留「延迟暂无数据源」的写死逻辑")
 	}
 }
+
+// ---- 「隧道流量封顶在 8」回归测试 ----
+// 用户真机实测 20M+ 但 Web 监控 Y 轴封顶 8、曲线平顶、速率数字也显示 8：
+// 根因是 sampleTraffic() 在采样阶段就 clamp(..., 0, G1.max) 截断了真实速率，
+// 且 G1.max 写死为 8 无任何自适应。修复后采样只保下界，量程交给显示层扩容。
+
+var (
+	renderChartsFuncStart   = regexp.MustCompile(`function\s+renderCharts\s*\(\s*\)\s*\{`)
+	initChartsFuncStart     = regexp.MustCompile(`function\s+initCharts\s*\(\s*\)\s*\{`)
+	ensureTrafficScaleStart = regexp.MustCompile(`function\s+ensureTrafficScale\s*\(\s*\)\s*\{`)
+	lowerBoundOnlyRate      = regexp.MustCompile(`Math\.max\s*\(\s*0\s*,`)
+)
+
+// stripLineComments 去掉 // 行注释后再断言，防止注释里提到 G1.max、Math.max 等
+// 字样造成误判，与 containsCall 一致只检查真实代码。
+func stripLineComments(code string) string {
+	var b strings.Builder
+	for _, line := range strings.Split(code, "\n") {
+		if i := strings.Index(line, "//"); i >= 0 {
+			line = line[:i]
+		}
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// mustExtractFuncBody 按函数签名正则定位并提取函数体，失败直接让测试终止。
+func mustExtractFuncBody(t *testing.T, html string, sig *regexp.Regexp, name string) string {
+	t.Helper()
+	loc := sig.FindStringIndex(html)
+	if loc == nil {
+		t.Fatalf("app.html 未找到 function %s(){...} 定义", name)
+	}
+	body := extractBracedBody(html, loc[1]-1)
+	if body == "" {
+		t.Fatalf("app.html 的 %s() 花括号不匹配，无法提取函数体", name)
+	}
+	return body
+}
+
+// TestSampleTrafficKeepsRealRate 守护根因：采样阶段不得把速率上界钉死在绘图量程。
+// 一旦有人改回 clamp(..., 0, G1.max)，采样代码会重新引用 G1.max 且丢失 Math.max(0, 形式，本测试立即失败。
+func TestSampleTrafficKeepsRealRate(t *testing.T) {
+	html := readAppHTML(t)
+	code := stripLineComments(mustExtractFuncBody(t, html, sampleTrafficFuncStart, "sampleTraffic"))
+
+	// 采样函数不得引用绘图量程上界：任何 clamp/Math.min 到 G1.max 的写法都会截断真实速率。
+	if strings.Contains(code, "G1.max") {
+		t.Error("sampleTraffic() 仍引用 G1.max：采样必须保留真实速率，量程只在绘制时扩容")
+	}
+	// 只保下界，防止 rx/tx 计数器回退时算出一个负速率。
+	if !lowerBoundOnlyRate.MatchString(code) {
+		t.Error("sampleTraffic() 速率计算应含 Math.max(0, ...) 只保下界的形式")
+	}
+	for _, want := range []string{
+		"const d = Math.max(0, (rx-lastRX)*8/1e6/dt)",
+		"const u = Math.max(0, (tx-lastTX)*8/1e6/dt)",
+	} {
+		if !strings.Contains(code, want) {
+			t.Errorf("sampleTraffic() 缺少真实速率计算 %q", want)
+		}
+	}
+}
+
+// TestTrafficChartScaleAdapts 守护流量图量程自适应：峰值超过当前上限时逐级翻倍
+// 并重建坐标轴，且扩容必须发生在绘制 G1 曲线之前，否则本轮高点仍被 py() 削平。
+// 量程只升不降，与延迟图 ensureLatencyScale() 同策略，避免历史点越界与刻度抖动。
+func TestTrafficChartScaleAdapts(t *testing.T) {
+	html := readAppHTML(t)
+	for _, sig := range []string{
+		"function trafficTicks(max)",
+		"function ensureTrafficScale()",
+	} {
+		if !strings.Contains(html, sig) {
+			t.Errorf("app.html 缺少流量图量程自适应函数 %q", sig)
+		}
+	}
+	body := stripLineComments(mustExtractFuncBody(t, html, ensureTrafficScaleStart, "ensureTrafficScale"))
+	for _, want := range []string{
+		"for(const v of down)",
+		"for(const v of up)",
+		"while(peak > max && max < 102400)",
+		"max *= 2",
+		"G1.max = max",
+		"trafficTicks(G1.max)",
+		`buildAxes(G1, $("svgTraffic"), $("chartTraffic")`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("ensureTrafficScale() 缺少量程自适应要素 %q", want)
+		}
+	}
+	rc := stripLineComments(mustExtractFuncBody(t, html, renderChartsFuncStart, "renderCharts"))
+	scaleIdx := strings.Index(rc, "ensureTrafficScale()")
+	lineIdx := strings.Index(rc, "pts(G1,down)")
+	if scaleIdx < 0 {
+		t.Error("renderCharts() 未调用 ensureTrafficScale()：流量图无法随真实速率扩容")
+	} else if lineIdx < 0 {
+		t.Error("renderCharts() 未绘制 pts(G1,down)：原有重绘能力回退")
+	} else if scaleIdx > lineIdx {
+		t.Error("renderCharts() 必须在绘制 G1 曲线之前调用 ensureTrafficScale()")
+	}
+}
+
+// TestTrafficChartInitialTicksUseHelper 断言 initCharts 用 trafficTicks(G1.max)
+// 生成初始刻度，不再写死 8/6/4/2/0，保证初始刻度与扩容后刻度同一来源。
+func TestTrafficChartInitialTicksUseHelper(t *testing.T) {
+	html := readAppHTML(t)
+	body := stripLineComments(mustExtractFuncBody(t, html, initChartsFuncStart, "initCharts"))
+	if !strings.Contains(body, "trafficTicks(G1.max)") {
+		t.Error("initCharts() 应使用 trafficTicks(G1.max) 生成流量图初始刻度")
+	}
+	if strings.Contains(body, `{v:8,label:"8"}`) {
+		t.Error("initCharts() 仍写死 8 Mbps 刻度：量程必须与自适应逻辑同源")
+	}
+}

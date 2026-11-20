@@ -35,8 +35,9 @@ govpn for Windows —— 运行须知
    - 仅支持 IPv4 full tunnel；split tunnel 与 IPv6 本期不支持。
    - 服务端下发的 DNS 搜索域（search domain）在 Windows 下无法通过 netsh 设置，
      已忽略并在调试日志中提示。
-   - full tunnel 会为物理默认网关添加一条 /32 例外路由，保证 DTLS 通道不中断；
-     断开时会随其他路由一并删除。
+   - 全局类策略（--route-mode global*）会把服务端 /32 与局域网例外钉在物理网关，
+     再由 govpn0 承接主表默认路由；两者断开时随其他路由一并删除。
+     不会额外添加网关 /32 或 SSH 对端 /32 钉住路由（那类路由会压过局域网 /16 例外导致内网不通）。
    - 若系统未找到默认网关（如纯静态地址环境），full tunnel 可能跳过默认路由，
      此时只有服务端下发的业务网段路由生效。
 
@@ -93,10 +94,11 @@ govpn for Windows —— 运行须知
    非回环 --listen 不再强制要求 token：不配 token 也能启动，但此时 Web 无鉴权、
    任何人可访问，请仅在可信网络暴露（风险自担）；配了 token 才会启用鉴权。
 
-   路由策略：--route-mode tunnel_only|custom|global|global_exclude_lan
-   默认 tunnel_only（等价旧版）。global 类在本平台是降级实现：主表默认路由 +
-   网关/LAN/SSH 对端 /32 例外，无法完全保护 SSH 回包，请只在物理控制台旁使用，
-   页面会给出明确红色/橙色警示并要求二次确认。
+   路由策略：--route-mode tunnel_only|custom|global|global_exclude_lan|global_exclude_custom
+   默认 tunnel_only（等价旧版）。其中 global_exclude_lan 为固定版（三段 RFC1918
+   不可编辑），global_exclude_custom 为可编辑版（内置 Web 页增删局域网例外、走物理网关）。
+   global 类在本平台是降级实现：主表默认路由 + 服务端/32 + LAN 例外，
+   无法完全保护 SSH 回包，请只在物理控制台旁使用，页面会给出明确红色/橙色警示并要求二次确认。
 
    服务化：govpn.exe service install/start/stop/run 目前是 P1 骨架（返回未启用提示），
    生产请以管理员终端运行 -D，或等待 P1 的 Windows 服务完整生命周期。

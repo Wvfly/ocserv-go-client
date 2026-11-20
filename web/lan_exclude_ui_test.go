@@ -68,4 +68,15 @@ func TestLANExcludeUIWiring(t *testing.T) {
 	if !strings.Contains(lanRender, "editable?'':' disabled'") {
 		t.Error("renderLANExcludes() 未按 isLANEditable 禁用固定版删除按钮")
 	}
+
+	// 问题3 前端根因守护：自定义卡不得再用 applyMode 复用固定版 mode，
+	// 否则点固定版时 applyMode===policyView.mode 会短路，不发 API、后端无机会重置三段。
+	customCardRe := regexp.MustCompile(`(?s)global_exclude_custom:\s*\{.*?\n    \},`)
+	customCard := customCardRe.FindString(html)
+	if customCard == "" {
+		t.Fatal("无法定位 global_exclude_custom 卡片定义")
+	}
+	if strings.Contains(customCard, "applyMode") {
+		t.Error("自定义卡仍有 applyMode 覆盖：两卡会共用 mode，点固定版被前端短路不发请求")
+	}
 }

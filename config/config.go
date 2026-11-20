@@ -39,10 +39,11 @@ const (
 // 路由策略字符串常量。config 层不 import policy（保持底座依赖方向单向），
 // 这里的值与 policy.RouteMode 的常量值严格一致，cmd 绑定 flag 时可直接比较/转换。
 const (
-	RouteModeGlobal           = "global"
-	RouteModeGlobalExcludeLAN = "global_exclude_lan"
-	RouteModeTunnelOnly       = "tunnel_only"
-	RouteModeCustom           = "custom"
+	RouteModeGlobal              = "global"
+	RouteModeGlobalExcludeLAN    = "global_exclude_lan"
+	RouteModeGlobalExcludeCustom = "global_exclude_custom"
+	RouteModeTunnelOnly          = "tunnel_only"
+	RouteModeCustom              = "custom"
 )
 
 // Config 保存连接所需的全部参数。
@@ -190,9 +191,9 @@ func (c *Config) Validate() error {
 	// ---- Web/daemon 新增校验（零值走默认，不影响历史配置）----
 	wc := c.WebCfg()
 	switch wc.RouteMode {
-	case RouteModeGlobal, RouteModeGlobalExcludeLAN, RouteModeTunnelOnly, RouteModeCustom:
+	case RouteModeGlobal, RouteModeGlobalExcludeLAN, RouteModeGlobalExcludeCustom, RouteModeTunnelOnly, RouteModeCustom:
 	default:
-		return fmt.Errorf("参数校验: 不支持的 --route-mode %q（仅支持 global/global_exclude_lan/tunnel_only/custom）", wc.RouteMode)
+		return fmt.Errorf("参数校验: 不支持的 --route-mode %q（仅支持 global/global_exclude_lan/global_exclude_custom/tunnel_only/custom）", wc.RouteMode)
 	}
 	if strings.TrimSpace(c.Token) != "" && strings.TrimSpace(c.TokenFile) != "" {
 		return fmt.Errorf("参数校验: --token 与 --token-file 不能同时给出")

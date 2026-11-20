@@ -67,6 +67,8 @@ func TestValidateWebFields(t *testing.T) {
 		{name: "token only ok", mutate: func(c *Config) { c.Token = "a" }},
 		{name: "token-file only ok", mutate: func(c *Config) { c.TokenFile = "/etc/token" }},
 		{name: "route mode global", mutate: func(c *Config) { c.RouteMode = "GLOBAL" }},
+		{name: "route mode fixed LAN exclude", mutate: func(c *Config) { c.RouteMode = RouteModeGlobalExcludeLAN }},
+		{name: "route mode custom LAN exclude", mutate: func(c *Config) { c.RouteMode = RouteModeGlobalExcludeCustom }},
 		{name: "route mode custom", mutate: func(c *Config) { c.RouteMode = RouteModeCustom }},
 		{name: "route mode invalid", mutate: func(c *Config) { c.RouteMode = "magic" }, wantErr: "--route-mode"},
 	}

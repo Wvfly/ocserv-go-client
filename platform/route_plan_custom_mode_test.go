@@ -48,6 +48,41 @@ func TestBuildPlanCustomLANModeSemantics(t *testing.T) {
 	}
 }
 
+// TestBuildPlanNewModeH1RedLine 新 mode 必须与固定版同属 global 类：
+// Linux 主表/隧道表能产生默认路由；tunnel_only/custom 仍绝无默认路由。
+func TestBuildPlanNewModeH1RedLine(t *testing.T) {
+	server := []model.Route{testRoute("10.10.5.0/24", nil)}
+	lan := []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"}
+	tunIP := net.ParseIP("172.25.0.6").To4()
+	physIP := net.ParseIP("192.168.146.30").To4()
+	physGW := net.ParseIP("192.168.146.2").To4()
+	serverIP := net.ParseIP("203.0.113.9").To4()
+
+	linux := BuildPlan(ModeGlobalExcludeCustom, server, nil, lan, tunIP, physIP, physGW, serverIP, linuxCapability())
+	if linux.DefaultRoute == nil || linux.DefaultRouteMetric != MainTableDefaultMetric || !linux.CleanableDefault {
+		t.Fatalf("新 mode 在 Linux 必须产出 metric=50 可清理主表默认路由: %+v", linux)
+	}
+	if len(linux.ExcludeRoutes) != 4 { // 服务端 /32 + LAN 三段
+		t.Fatalf("新 mode 必须下发服务端 /32 + LAN 三段, 实际 %d: %+v", len(linux.ExcludeRoutes), linux.ExcludeRoutes)
+	}
+	legacy := BuildPlan(ModeGlobalExcludeCustom, server, nil, lan, tunIP, physIP, physGW, serverIP,
+		PlatformCapability{SourceBasedRouting: true, CanHotSwitchGlobal: true})
+	if !legacy.UsePolicyRouting || len(legacy.PolicyTableRoutes) == 0 {
+		t.Fatalf("新 mode 在历史 PBR 能力下必须产出隧道表默认路由: %+v", legacy)
+	}
+	degraded := BuildPlan(ModeGlobalExcludeCustom, server, nil, lan, tunIP, physIP, physGW, serverIP,
+		PlatformCapability{SourceBasedRouting: false, CanHotSwitchGlobal: false, Note: "test"})
+	if degraded.DefaultRoute == nil || !degraded.NeedReconnect {
+		t.Fatalf("新 mode 在无源选路能力下必须降级为主表默认路由且需重连: %+v", degraded)
+	}
+	for _, mode := range []string{ModeTunnelOnly, ModeCustom} {
+		plan := BuildPlan(mode, server, nil, lan, tunIP, physIP, physGW, serverIP, linuxCapability())
+		if PlanHasDefaultV4(&plan) {
+			t.Errorf("非 global 模式 %s 违反 H1 红线产生默认路由: %+v", mode, plan)
+		}
+	}
+}
+
 // reflectPlansEqual 比较两份计划的关键决策字段（Reason 含 mode 名称，不比较）。
 func reflectPlansEqual(a, b RoutePlan) bool {
 	if a.UsePolicyRouting != b.UsePolicyRouting || a.DefaultRouteMetric != b.DefaultRouteMetric ||

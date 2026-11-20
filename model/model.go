@@ -73,7 +73,8 @@ type PolicyViewDTO struct {
 	Mode        string      `json:"mode"`
 	ApplyStatus string      `json:"apply_status"`
 	Rules       []RouteView `json:"rules"`
-	// LANExcludes 是 global_exclude_lan 策略下走物理网关的局域网例外网段。
+	// LANExcludes 是 global 类两版（固定版 global_exclude_lan / 自定义版
+	// global_exclude_custom）下走物理网关的局域网例外网段。
 	LANExcludes []string `json:"lan_excludes"`
 }
 

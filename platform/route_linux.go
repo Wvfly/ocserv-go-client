@@ -189,16 +189,7 @@ func isProjectRule(rule *netlink.Rule, ctx RouteContext) bool {
 // 源 IP 统一转成 4 字节文本，避免 netlink 返回的 16 字节 IPv4 表示与新规则
 // 的 4 字节表示不同，被误判成孤儿而错删本次刚添加的规则。
 func ruleIdentity(rule *netlink.Rule) string {
-	src := "<nil>"
-	if rule.Src != nil && rule.Src.IP != nil {
-		if v4 := rule.Src.IP.To4(); v4 != nil {
-			ones, _ := rule.Src.Mask.Size()
-			src = fmt.Sprintf("%s/%d", v4.String(), ones)
-		} else {
-			src = rule.Src.String()
-		}
-	}
-	return fmt.Sprintf("%s|%d|%d", src, rule.Table, rule.Priority)
+	return ruleLifecycleKey(rule)
 }
 
 // isProjectTableRoute 判断路由是否在**本项目专用**的 table 100/101 内且为合法 IPv4 目标。
@@ -219,11 +210,7 @@ func isProjectTableRoute(route *netlink.Route) bool {
 // routeIdentity 生成路由身份键（table + CIDR + 网关）；不比 LinkIndex，避免重启后
 // ifindex 变化导致同一条路由被误判为孤儿。
 func routeIdentity(route *netlink.Route) string {
-	gw := "<nil>"
-	if route.Gw != nil {
-		gw = route.Gw.String()
-	}
-	return fmt.Sprintf("%d|%s|%s", route.Table, routeDst(route), gw)
+	return routeLifecycleKey(route)
 }
 
 // addRuleWithUndo 添加 rule 并压入 undo。
@@ -271,6 +258,17 @@ func (p *linuxPlatform) addRouteWithUndo(ops linkOperator, route *netlink.Route,
 				logger.WithStage(logger.StageTUN).Warnf(
 					"路由 %s(table=%d) 已存在且属于本项目专用表，纳入本次状态管理",
 					routeDst(route), route.Table)
+				state.routes = append(state.routes, route)
+				*undo = append(*undo, routeUndo{link: ops, route: route})
+				return nil
+			}
+			// 差集保护（重复 apply / 增删单条 LAN 例外的关键）：主表路由 EEXIST 时
+			// 若与上一份本项目 state 中的登记项三元组完全一致，则精确认领进新 state/undo，
+			// 让 ApplyPlan 的差集清理跳过它；否则仍跳过不认领，避免误删用户同 CIDR 路由。
+			// 这里不触碰 TUN 默认路由的 isProjectTunnelDefault 四重硬闸。
+			if previous := p.routeState; previous != nil && canClaimFromPrevious(route, previous.routes) {
+				logger.WithStage(logger.StageTUN).Debugf(
+					"主表路由 %s 已存在且与上一份本项目 state 精确匹配，纳入本次状态管理", routeDst(route))
 				state.routes = append(state.routes, route)
 				*undo = append(*undo, routeUndo{link: ops, route: route})
 				return nil
@@ -776,9 +774,21 @@ func (p *linuxPlatform) ApplyPlan(plan *RoutePlan) error {
 	old := p.routeState
 	p.routeState = state
 	if old != nil {
-		if err := p.clearState(old); err != nil {
-			p.orphaned = append(p.orphaned, old)
-			logger.WithStage(logger.StageTUN).Warnf("旧策略路由清理失败，保留并存待下次清理: %v", err)
+		// 先加后删的差集保护（与 Windows route_windows.go 同语义）：
+		// 未变化的 LAN 例外/服务端 /32/隧道网段若因 EEXIST 从上份 state 精确认领，
+		// 必须跳过删除；否则重复 apply 或只增删一条例外会误删其余仍在使用的路由。
+		stale := &routeExecutionState{
+			routes: stateRouteDifference(old.routes, state.routes),
+			rules:  stateRuleDifference(old.rules, state.rules),
+			ctx:    old.ctx,
+		}
+		if len(stale.routes) > 0 || len(stale.rules) > 0 {
+			if err := p.clearState(stale); err != nil {
+				// 只把差集中删除失败的项暂存；仍在使用的路由不进 orphaned，
+				// 否则后续 ClearPlan 会连带删除新计划仍在用的路由。
+				p.orphaned = append(p.orphaned, stale)
+				logger.WithStage(logger.StageTUN).Warnf("旧策略路由清理失败，保留并存待下次清理: %v", err)
+			}
 		}
 	}
 	logger.WithStage(logger.StageTUN).Infof(

@@ -313,3 +313,28 @@ func TestPlanFullTunnelRedLineKept(t *testing.T) {
 		t.Error("Reason 不应为空")
 	}
 }
+
+// TestBuildLANExcludeRoutesIPv4Only 守护 P2 最终防线：即使绕过 web/policy 校验，
+// IPv6 与任意默认路由也不得生成 Via=IPv4 物理网关的例外路由（否则执行层整次失败）。
+func TestBuildLANExcludeRoutesIPv4Only(t *testing.T) {
+	gw := net.ParseIP("192.168.146.2").To4()
+	routes := buildLANExcludeRoutes([]string{
+		"10.0.0.0/8", "192.168.88.1/24", "0.0.0.0/0",
+		"fc00::/7", "2001:db8::/32", "::/0", "not-a-cidr",
+	}, gw)
+	if len(routes) != 2 {
+		t.Fatalf("只应保留两条 IPv4 非默认例外, 实际 %d: %+v", len(routes), routes)
+	}
+	got := make(map[string]bool, len(routes))
+	for _, r := range routes {
+		got[r.Dest.String()] = true
+		if r.Via == nil || !r.Via.Equal(gw) {
+			t.Errorf("LAN 例外未钉物理网关 %v: %+v", gw, r)
+		}
+	}
+	for _, want := range []string{"10.0.0.0/8", "192.168.88.0/24"} {
+		if !got[want] {
+			t.Errorf("缺少应有的 LAN 例外 %s: %+v", want, got)
+		}
+	}
+}

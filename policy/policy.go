@@ -168,6 +168,9 @@ func ValidatePolicy(p *Policy) error {
 		if isDefaultAny(canonical) {
 			return fmt.Errorf("策略校验: LAN 例外不得为默认路由 %q", cidr)
 		}
+		if !isIPv4NonDefault(canonical) {
+			return fmt.Errorf("策略校验: LAN 例外 #%d 仅支持 IPv4 网段 %q", i, cidr)
+		}
 		if seenLAN[canonical] {
 			continue
 		}
@@ -175,6 +178,18 @@ func ValidatePolicy(p *Policy) error {
 		p.LANExcludes[i] = canonical
 	}
 	return nil
+}
+
+// isIPv4NonDefault 判断 CIDR 是否为 IPv4 非默认网段。
+// 本期 LAN 例外一律 IPv4-only：IPv6 例外会生成 Via=IPv4 物理网关的路由，
+// Linux netlink / Windows netsh 均会拒绝，必须在校验层提前拦下。
+func isIPv4NonDefault(cidr string) bool {
+	_, network, err := net.ParseCIDR(strings.TrimSpace(cidr))
+	if err != nil || network == nil {
+		return false
+	}
+	ones, bits := network.Mask.Size()
+	return bits == 32 && ones > 0
 }
 
 // isDefaultAny 判断任意地址族的默认路由（IPv4 0.0.0.0/0 或 IPv6 ::/0）。

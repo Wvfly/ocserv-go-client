@@ -30,6 +30,8 @@ func TestLANExcludeUIWiring(t *testing.T) {
 		"function addLANExclude()",
 		"暂无局域网例外",
 		"物理网卡 (GW)",
+		// P1：删空护栏保留，但最后一条必须给出明确提示
+		"删除后将自动恢复默认三段",
 		// 增删端点调用（POST 新增 / DELETE 删除）
 		`api("/api/lan-excludes", {method:"POST"`,
 		`api("/api/lan-excludes/"+encodeURIComponent(cidr), {method:"DELETE"})`,

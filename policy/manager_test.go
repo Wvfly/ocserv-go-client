@@ -278,6 +278,20 @@ func TestManagerAddAndDelLANExclude(t *testing.T) {
 		}
 	}
 
+	// IPv6 非默认例外同样拒绝：Via=IPv4 物理网关无法下发，必须提前拦下。
+	for _, bad := range []string{"fc00::/7", "2001:db8::/32"} {
+		res := mgr.AddLANExclude(context.Background(), bad)
+		if res.Status != StatusFailed || !strings.Contains(res.Message, "仅支持 IPv4") ||
+			!strings.HasPrefix(res.Message, "增加 LAN 例外失败:") {
+			t.Errorf("AddLANExclude(%q) 应在入口拒绝 IPv6: %+v", bad, res)
+		}
+		res = mgr.DelLANExclude(context.Background(), bad)
+		if res.Status != StatusFailed || !strings.Contains(res.Message, "仅支持 IPv4") ||
+			!strings.HasPrefix(res.Message, "删除 LAN 例外失败:") {
+			t.Errorf("DelLANExclude(%q) 应在入口拒绝 IPv6: %+v", bad, res)
+		}
+	}
+
 	// 删除成功：当前视图移除，热应用计划不再含该网段。
 	deleted := mgr.DelLANExclude(context.Background(), "192.168.88.0/24")
 	if deleted.Status != StatusApplied {
@@ -298,6 +312,41 @@ func TestManagerAddAndDelLANExclude(t *testing.T) {
 	missing := mgr.DelLANExclude(context.Background(), "172.20.0.0/16")
 	if missing.Status != StatusFailed || !strings.Contains(missing.Message, "不存在") {
 		t.Fatalf("删除不存在的 LAN 例外应失败: %+v", missing)
+	}
+}
+
+// TestManagerLANExcludeModeGuard 守护 P1：非 global 策略下增删 LAN 例外会触发
+// ApplyPlan 的 clearState(old)，撤销既有保护并 restoreRpFilter。必须在入口拒绝，
+// 且不得产生任何新的下发。
+func TestManagerLANExcludeModeGuard(t *testing.T) {
+	exec := &fakeExecutor{cap: linuxFakeCap()}
+	mgr := NewManager(exec, managerSnapshot()) // RouteMode 为空 → tunnel_only
+
+	for _, mode := range []RouteMode{ModeTunnelOnly, ModeCustom} {
+		if mode != ModeTunnelOnly {
+			res := mgr.Apply(context.Background(), Policy{Mode: mode})
+			if res.Status != StatusApplied {
+				t.Fatalf("切到 %s 失败: %+v", mode, res)
+			}
+		}
+		plansBefore := len(exec.plans)
+		add := mgr.AddLANExclude(context.Background(), "192.168.88.0/24")
+		if add.Status != StatusFailed || !strings.Contains(add.Message, "仅在全局排除策略下可编辑局域网例外") {
+			t.Errorf("%s: AddLANExclude 应被拒绝, 实际 %+v", mode, add)
+		}
+		del := mgr.DelLANExclude(context.Background(), "10.0.0.0/8")
+		if del.Status != StatusFailed || !strings.Contains(del.Message, "仅在全局排除策略下可编辑局域网例外") {
+			t.Errorf("%s: DelLANExclude 应被拒绝, 实际 %+v", mode, del)
+		}
+		if len(exec.plans) != plansBefore {
+			t.Errorf("%s: 被拒绝的 LAN 例外操作不得下发执行器, before=%d after=%d",
+				mode, plansBefore, len(exec.plans))
+		}
+		for _, cidr := range mgr.Current().LANExcludes {
+			if cidr == "192.168.88.0/24" {
+				t.Errorf("%s: 非 global 策略不得写入 LAN 例外", mode)
+			}
+		}
 	}
 }
 

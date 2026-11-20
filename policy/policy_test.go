@@ -135,6 +135,7 @@ func TestValidatePolicyRejectsInvalidInput(t *testing.T) {
 		{name: "bad origin", p: Policy{Rules: []RouteRule{{CIDR: "10.0.0.0/8", Origin: "hacker"}}}, want: "origin"},
 		{name: "bad lan exclude", p: Policy{LANExcludes: []string{"oops/8"}}, want: "LAN"},
 		{name: "default lan exclude", p: Policy{LANExcludes: []string{"0.0.0.0/0"}}, want: "默认路由"},
+		{name: "ipv6 lan exclude", p: Policy{LANExcludes: []string{"fc00::/7"}}, want: "仅支持 IPv4"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

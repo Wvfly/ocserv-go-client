@@ -321,12 +321,18 @@ func (m *PolicyManager) AddLANExclude(ctx context.Context, cidr string) ApplyRes
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if !IsGlobalMode(m.current.Mode) {
+		return m.failLocked("增加 LAN 例外失败: 仅在全局排除策略下可编辑局域网例外")
+	}
 	canonical, err := canonicalCIDR(cidr)
 	if err != nil {
 		return m.failLocked(fmt.Sprintf("增加 LAN 例外失败: %v", err))
 	}
 	if IsDefaultV4(canonical) || isDefaultAny(canonical) {
 		return m.failLocked("增加 LAN 例外失败: LAN 例外不得为默认路由（请使用全局策略）")
+	}
+	if !isIPv4NonDefault(canonical) {
+		return m.failLocked("增加 LAN 例外失败: 局域网例外仅支持 IPv4 非默认网段")
 	}
 	next := clonePolicy(m.current)
 	for _, existing := range next.LANExcludes {
@@ -343,12 +349,18 @@ func (m *PolicyManager) DelLANExclude(ctx context.Context, cidr string) ApplyRes
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if !IsGlobalMode(m.current.Mode) {
+		return m.failLocked("删除 LAN 例外失败: 仅在全局排除策略下可编辑局域网例外")
+	}
 	canonical, err := canonicalCIDR(cidr)
 	if err != nil {
 		return m.failLocked(fmt.Sprintf("删除 LAN 例外失败: %v", err))
 	}
 	if IsDefaultV4(canonical) || isDefaultAny(canonical) {
 		return m.failLocked("删除 LAN 例外失败: LAN 例外不得为默认路由")
+	}
+	if !isIPv4NonDefault(canonical) {
+		return m.failLocked("删除 LAN 例外失败: 局域网例外仅支持 IPv4 非默认网段")
 	}
 	next := clonePolicy(m.current)
 	for i, existing := range next.LANExcludes {

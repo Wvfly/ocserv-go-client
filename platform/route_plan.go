@@ -296,7 +296,10 @@ func buildLANExcludeRoutes(lanExcludes []string, physGW net.IP) []model.Route {
 			continue
 		}
 		ones, bits := network.Mask.Size()
-		if ones == 0 && (bits == 32 || bits == 128) {
+		// 最终防线：本期 LAN 例外只接受 IPv4 非默认网段。IPv6 例外会生成
+		// Via=IPv4 物理网关的路由，执行层（netlink/netsh）会拒绝并让整次 apply
+		// 失败；即使绕过 web/policy 校验也必须在此静默丢弃。
+		if bits != 32 || ones == 0 {
 			continue
 		}
 		key := network.String()

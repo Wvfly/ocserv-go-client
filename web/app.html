@@ -705,6 +705,10 @@
       btn.addEventListener("click", ()=>{
         const cidr = btn.getAttribute("data-cidr");
         if(!cidr) return;
+        // 后端护栏：删空会自动回填默认三段（避免内网/SSH 全部走隧道）。
+        // 删最后一条前明确告知，避免用户以为删除失效。
+        if(excludes.length === 1 &&
+           !window.confirm("至少保留一条局域网例外以保护内网访问与 SSH，删除后将自动恢复默认三段。确认删除吗？")) return;
         api("/api/lan-excludes/"+encodeURIComponent(cidr), {method:"DELETE"})
           .then(()=>{ toast("已移除局域网例外 "+cidr); refreshAll(); })
           .catch(e=>toast(e.message, true));

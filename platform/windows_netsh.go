@@ -13,8 +13,10 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/text/encoding/simplifiedchinese"
 
 	"github.com/govpn/ocserv-go-client/logger"
@@ -27,8 +29,18 @@ type netshRunner func(args ...string) ([]byte, error)
 type commandRunner func(name string, args ...string) ([]byte, error)
 
 // defaultCommandRunner 是真实实现：参数以切片传递，绝不使用 sh -c 式拼接。
+//
+// Windows 后台进程（-D，DETACHED_PROCESS 启动）没有控制台，裸 exec 启动
+// netsh/ipconfig 这类控制台程序时，系统会自动为其分配一个新控制台窗口，
+// 命令结束即销毁 —— 表现为桌面终端快速闪动。切换路由模式会连续执行多条
+// netsh，因而闪成一串。显式设置 CREATE_NO_WINDOW 抑制该窗口即可根治。
+//
+// 注意：CREATE_NO_WINDOW 与 DETACHED_PROCESS 互斥，不可同设；这里只设前者。
+// CombinedOutput() 语义保持不变（捕获 stdout+stderr 供解码与排障）。
 var defaultCommandRunner commandRunner = func(name string, args ...string) ([]byte, error) {
-	return exec.Command(name, args...).CombinedOutput()
+	cmd := exec.Command(name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
+	return cmd.CombinedOutput()
 }
 
 // newDefaultNetshRunner 把 commandRunner 包装成 netshRunner。

@@ -13,6 +13,7 @@ import (
 	"github.com/govpn/ocserv-go-client/cstp"
 	"github.com/govpn/ocserv-go-client/logger"
 	"github.com/govpn/ocserv-go-client/platform"
+	"github.com/govpn/ocserv-go-client/reconnect"
 	"github.com/govpn/ocserv-go-client/tlsutil"
 )
 
@@ -79,6 +80,10 @@ func exitCode(err error) int {
 		return ExitOK
 	}
 	switch {
+	case errors.Is(err, reconnect.ErrReconnectExhausted):
+		// 自动重连耗尽：复用既有网络错误退出码，不新增码值（架构 A7 裁决）。
+		// 置于最前，确保即使底层 Cause 是 auth/tunnel 等错误也统一映射 ExitNetwork。
+		return ExitNetwork
 	case errors.Is(err, errUsage):
 		return ExitUsage
 	case errors.Is(err, platform.ErrNoPrivilege):

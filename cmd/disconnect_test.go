@@ -142,3 +142,66 @@ func TestDisconnectTimeout(t *testing.T) {
 		t.Fatalf("超时过早返回: 耗时 %v", elapsed)
 	}
 }
+
+// ---- Q4：重连态下的 disconnect 语义 ----
+
+// setupDisconnectReconnectingState 写入处于重连中的 state，模拟 Runner 在退避间隙维持的 state。
+func setupDisconnectReconnectingState(t *testing.T, pid int) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "state.json")
+	t.Setenv("GOVPN_STATE_PATH", path)
+	if err := state.Save(&state.ConnState{
+		PID: pid, Server: "vpn.example.com:443",
+		LinkStatus: state.LinkReconnecting, ReconnectAttempt: 1, ReconnectMaxAttempts: 5,
+	}); err != nil {
+		t.Fatalf("保存重连态测试状态失败: %v", err)
+	}
+}
+
+// TestDisconnectReconnectingSuccess 覆盖重连间隙期：发信号成功 → Runner 终止整轮循环并清 state
+// → !Exists() 轮询结束 → 返回 0；同时断言补加了重连态日志文案。
+func TestDisconnectReconnectingSuccess(t *testing.T) {
+	setupDisconnectReconnectingState(t, 4242)
+	injectSend(t, func(pid int) error {
+		if pid != 4242 {
+			t.Errorf("sendDisconnect pid = %d, want 4242", pid)
+		}
+		return state.Clear() // 模拟 Runner 收到信号后终止整轮重连并清 state
+	})
+
+	logs := captureLogger(t)
+	if err := runDisconnect(newDisconnectTestCmd(context.Background()), nil); err != nil {
+		t.Fatalf("重连态 runDisconnect 应返回成功: %v", err)
+	}
+	if state.Exists() {
+		t.Fatal("断开后 state 应被清除")
+	}
+	if !strings.Contains(logs(), "自动重连中") {
+		t.Errorf("重连态应补充断开日志文案, 实际日志: %s", logs())
+	}
+}
+
+// TestDisconnectReconnectingDeadProcess 覆盖重连态下发信号遇到"进程已死"：
+// 仍走既有死进程兜底清理分支，返回 0（进程已死分支零回归）。
+func TestDisconnectReconnectingDeadProcess(t *testing.T) {
+	setupDisconnectReconnectingState(t, 71926)
+	injectSend(t, func(int) error { return errors.New("disconnect: os: process already finished") })
+
+	cleanedPID := 0
+	orig := cleanupAfterDeadProcess
+	cleanupAfterDeadProcess = func(st *state.ConnState) {
+		cleanedPID = st.PID
+		_ = state.Clear()
+	}
+	t.Cleanup(func() { cleanupAfterDeadProcess = orig })
+
+	if err := runDisconnect(newDisconnectTestCmd(context.Background()), nil); err != nil {
+		t.Fatalf("重连态进程已死应返回成功: %v", err)
+	}
+	if cleanedPID != 71926 {
+		t.Fatalf("死进程兜底清理未执行, cleanedPID=%d", cleanedPID)
+	}
+	if state.Exists() {
+		t.Fatal("死进程清理后 state 应被清除")
+	}
+}

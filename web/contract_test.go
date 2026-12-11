@@ -26,7 +26,7 @@ var forbiddenFieldReads = []forbiddenFieldRead{
 	{
 		name: "WebStatus 字段",
 		pattern: regexp.MustCompile(
-			`\bstatus\.(?:Connected|Server|LocalIP|Tunnel|MTU|UptimeSec|RXBytes|TXBytes|LatencyMS|Mode|ApplyStatus|Routes)\b`),
+			`\bstatus\.(?:Connected|Server|LocalIP|Tunnel|MTU|UptimeSec|RXBytes|TXBytes|LatencyMS|Mode|ApplyStatus|Routes|Status|ReconnectAttempt|ReconnectMaxAttempts|NextRetryInSec|LastError)\b`),
 	},
 	{
 		name:    "PolicyViewDTO 字段",
@@ -53,6 +53,12 @@ var requiredSnakeCaseFields = []string{
 	"status.mode",
 	"status.apply_status",
 	"status.routes",
+	// 自动重连链路元数据（v1.1）：5 个 snake_case 字段必须被页面读取。
+	"status.status",
+	"status.reconnect_attempt",
+	"status.reconnect_max_attempts",
+	"status.next_retry_in_sec",
+	"status.last_error",
 	"policyView.mode",
 	"policyView.apply_status",
 	"policyView.rules",

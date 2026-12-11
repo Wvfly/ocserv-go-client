@@ -3,6 +3,7 @@ package cmd
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"github.com/govpn/ocserv-go-client/config"
 	"github.com/govpn/ocserv-go-client/daemon"
 	"github.com/govpn/ocserv-go-client/logger"
+	"github.com/govpn/ocserv-go-client/reconnect"
 	"github.com/govpn/ocserv-go-client/session"
 )
 
@@ -57,6 +59,12 @@ var (
 	flagRouteMode string
 	// flagChildChannel 是 daemon 子进程私有标记（隐藏，不出现在 help）。
 	flagChildChannel string
+
+	// 自动重连 flag（T04 / Q1：默认开启，--no-auto-reconnect 显式关闭）。
+	flagNoAutoReconnect         bool
+	flagReconnectInitialBackoff int
+	flagReconnectMaxBackoff     int
+	flagReconnectMaxAttempts    int
 )
 
 // connectCmd 是 connect 子命令。
@@ -96,6 +104,47 @@ func init() {
 	// 内部子进程标记：必须注册，否则 Cobra 会在 RunE 之前报 unknown flag。
 	f.StringVar(&flagChildChannel, daemon.ChildFlagName, "", "内部使用：daemon 子进程凭据通道")
 	_ = f.MarkHidden(daemon.ChildFlagName)
+
+	// ---- 自动重连（T04）：默认开启，--no-auto-reconnect 完全回退 v1.0 原路径 ----
+	f.BoolVar(&flagNoAutoReconnect, "no-auto-reconnect", false,
+		"关闭自动重连：给出后断线即退出，完全回退旧行为")
+	f.IntVar(&flagReconnectInitialBackoff, "reconnect-initial-backoff",
+		config.DefaultReconnectInitialBackoff, "自动重连退避初值（秒，默认 1）")
+	f.IntVar(&flagReconnectMaxBackoff, "reconnect-max-backoff",
+		config.DefaultReconnectMaxBackoff, "自动重连退避封顶（秒，默认 30）")
+	f.IntVar(&flagReconnectMaxAttempts, "reconnect-max-attempts",
+		config.DefaultReconnectMaxAttempts, "自动重连最大次数（1..100，不含首轮，默认 5）")
+}
+
+// reconnectRun / sessionConnect 是可注入的分流执行点：单测用 fake 断言"是否走了重连路径"，
+// 生产路径保持默认实现；关闭开关时的 sessionConnect 逐字保留 v1.0 原调用 session.New(cfg).Connect(ctx)。
+var (
+	reconnectRun   = reconnect.Run
+	sessionConnect = func(ctx context.Context, cfg *config.Config) error { return session.New(cfg).Connect(ctx) }
+)
+
+// applyReconnectFlags 把 4 个 CLI flag 绑定到 cfg.Reconnect。
+// --no-auto-reconnect 给出时 Enabled=false，runConnect 据此回退原路径。
+func applyReconnectFlags(cfg *config.Config, noAuto bool, initial, maxBackoff, attempts int) {
+	if cfg == nil {
+		return
+	}
+	cfg.Reconnect.Enabled = !noAuto
+	cfg.Reconnect.InitialBackoff = initial
+	cfg.Reconnect.MaxBackoff = maxBackoff
+	cfg.Reconnect.MaxAttempts = attempts
+}
+
+// connectWithReconnect 按 cfg.Reconnect.Enabled 分流连接执行路径：
+//   - 开启（默认）：reconnect.Run —— 进程级自动重连循环（托管 Session）；
+//   - 关闭（--no-auto-reconnect）：session.New(cfg).Connect(ctx) —— v1.0 原路径逐字保留。
+//
+// 前台与 daemon 子进程两个 Connect 调用点统一走本函数，保证开关语义一致。
+func connectWithReconnect(ctx context.Context, cfg *config.Config) error {
+	if cfg != nil && cfg.Reconnect.Enabled {
+		return reconnectRun(ctx, cfg)
+	}
+	return sessionConnect(ctx, cfg)
 }
 
 // runConnect 组装配置并启动 Session；daemon 父进程只负责 spawn 后立即返回。
@@ -111,7 +160,9 @@ func runConnect(cmd *cobra.Command, args []string) error {
 		cfg.Password = child.Secret
 		cfg.Token = child.Token
 		logger.WithStage(logger.StageCmd).Debugf("daemon 子进程连接参数: %s", cfg.Redacted())
-		return session.New(cfg).Connect(cmd.Context())
+		// daemon 子进程的 cfg 来自 RedactedClone，Reconnect 配置随值拷贝一并携带；
+		// 统一走分流函数：默认自动重连，--no-auto-reconnect（Enabled=false）回退原路径。
+		return connectWithReconnect(cmd.Context(), cfg)
 	}
 
 	cfg := config.Default()
@@ -139,6 +190,9 @@ func runConnect(cmd *cobra.Command, args []string) error {
 	cfg.Port = flagPort
 	cfg.LogFile = flagLogFile
 	cfg.RouteMode = flagRouteMode
+	// 自动重连 flag 绑定：cfg 由 config.Default() 构造已带默认值，这里按 flag 覆盖。
+	applyReconnectFlags(cfg, flagNoAutoReconnect, flagReconnectInitialBackoff,
+		flagReconnectMaxBackoff, flagReconnectMaxAttempts)
 
 	if err := resolveToken(cfg, flagToken, flagTokenFile, os.Getenv); err != nil {
 		return err
@@ -153,7 +207,7 @@ func runConnect(cmd *cobra.Command, args []string) error {
 
 	// systemd 环境或显式非 daemon：直接前台连接（T05 会在此接入 Session 的 Web/PolicyManager）。
 	if !daemon.ShouldDaemon(cfg) {
-		return session.New(cfg).Connect(cmd.Context())
+		return connectWithReconnect(cmd.Context(), cfg)
 	}
 
 	unlock, err := daemon.AcquireInstanceLock()

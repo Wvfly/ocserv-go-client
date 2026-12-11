@@ -8,6 +8,7 @@ import (
 	"github.com/govpn/ocserv-go-client/auth"
 	"github.com/govpn/ocserv-go-client/cstp"
 	"github.com/govpn/ocserv-go-client/platform"
+	"github.com/govpn/ocserv-go-client/reconnect"
 	"github.com/govpn/ocserv-go-client/tlsutil"
 )
 
@@ -28,6 +29,8 @@ func TestExitCode(t *testing.T) {
 		{name: "network error", err: fmt.Errorf("dial: %w", tlsutil.ErrNetwork), want: ExitNetwork},
 		{name: "tunnel setup", err: platform.ErrTunnelSetup, want: ExitTunnel},
 		{name: "cstp tunnel error", err: fmt.Errorf("cstp: %w", cstp.ErrTunnel), want: ExitTunnel},
+		{name: "reconnect exhausted", err: reconnect.ErrReconnectExhausted, want: ExitNetwork},
+		{name: "reconnect exhausted wrapped", err: fmt.Errorf("run: %w", &reconnect.ExhaustedError{Attempts: 5, Cause: errors.New("x")}), want: ExitNetwork},
 	}
 
 	for _, tt := range tests {

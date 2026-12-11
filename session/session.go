@@ -48,6 +48,12 @@ type Session struct {
 	authCli *http.Client
 	stateOK bool
 
+	// ---- 自动重连托管模式（v1.1，仅 Managed() 构造时置位）----
+	// managed=true 时 Close 保留 state/PID、信号与 Web 由 Runner 进程级接管。
+	managed bool
+	// userDisconnect 记录 IPC 回调 / ctx 取消导致的正常断开，供 Runner 判定用户意图。
+	userDisconnect atomic.Bool
+
 	cancel    context.CancelFunc
 	closeOnce sync.Once
 	closeErr  error
@@ -85,8 +91,23 @@ var (
 	_ web.Controller    = (*Session)(nil)
 )
 
-// New 构造 Session。
-func New(cfg *config.Config) *Session { return &Session{cfg: cfg} }
+// New 构造 Session。可选 Option 仅用于增量能力；不传任何 Option 时
+// 与历史签名 session.New(cfg) 行为完全一致。
+func New(cfg *config.Config, opts ...Option) *Session {
+	s := &Session{cfg: cfg}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	return s
+}
+
+// UserInitiated 返回是否已经确认是用户主动断开（IPC 回调或 ctx 取消）。
+// Runner 用它把"正常断开"与"异常掉线"区分开，避免误触发重连。
+func (s *Session) UserInitiated() bool {
+	return s != nil && s.userDisconnect.Load()
+}
 
 // ---- web.StateProvider 实现：进程内快照，零 IPC ----
 
@@ -104,8 +125,13 @@ func (s *Session) publishSnapshot(connected bool) {
 	if connected {
 		s.refreshActiveCIDRs()
 	}
+	linkStatus := ""
+	if connected {
+		linkStatus = model.LinkStatusConnected
+	}
 	st := model.WebStatus{
 		Connected:   connected,
+		Status:      linkStatus,
 		Server:      s.connServer,
 		LocalIP:     s.connLocal,
 		Tunnel:      s.connTunnel,
@@ -366,7 +392,9 @@ func (s *Session) attachPolicyAndWeb(ctx context.Context, tunIP net.IP, serverRo
 		logger.WithStage(logger.StageSession).Warnf("初始路由策略 %s 应用失败: %s", mode, res.Message)
 	}
 
-	if !s.cfg.Web {
+	// 托管模式下 Web 由 Runner 跨轮常驻持有，本轮 Session 不再创建/关闭它，
+	// 避免每轮重连重复绑定同一端口；publishSnapshot 仍照常发布供 Provider 读取。
+	if !s.cfg.Web || s.managed {
 		s.publishSnapshot(true)
 		return nil
 	}
@@ -395,7 +423,13 @@ var startDisconnectListener = disconnectsignal.Serve
 // 可与 Close() / stopSignals() 的多次调用安全共存。
 // 抽成私有方法仅为可测试性，不改变 Connect 的清理语义。
 func (s *Session) startDisconnectMonitor() (stop func(), err error) {
+	// 托管模式：Runner 已在进程级注册 signal + IPC，本 Session 不再监听，
+	// 防止 Windows 命名管道双重监听争抢同一个 shutdown 命令。
+	if s.managed {
+		return func() {}, nil
+	}
 	stop, err = startDisconnectListener(os.Getpid(), func(reason string) {
+		s.userDisconnect.Store(true)
 		logger.WithStage(logger.StageSession).Infof("收到断开请求(%s)，正在断开", reason)
 		if s.cancel != nil {
 			s.cancel()
@@ -635,6 +669,11 @@ func (s *Session) Connect(ctx context.Context) error {
 	s.forwarder.Store(forwarder)
 	logger.WithStage(logger.StageSession).Infof("已连接（%s），数据通道 %s", st.Server, s.data.Kind())
 	err = forwarder.Run(runCtx)
+	// 托管模式下 Forwarder.Run 在 ctx 取消（用户 SIGINT/SIGTERM/IPC）时返回 nil，
+	// 这正是"用户主动断开"的判据；Runner 会先检查 rootCtx，这里提供更早的信号。
+	if s.managed && err == nil && (ctx.Err() != nil || runCtx.Err() != nil) {
+		s.userDisconnect.Store(true)
+	}
 	if err != nil {
 		return fmt.Errorf("session: 转发终止: %w", err)
 	}
@@ -644,6 +683,11 @@ func (s *Session) Connect(ctx context.Context) error {
 
 // watchSignals 监听 SIGINT/SIGTERM，收到后触发 cancel 走统一清理流程。
 func (s *Session) watchSignals() {
+	// 托管模式：信号由 Runner 进程级接管，函数体降级为 no-op；
+	// Connect 中的调用点与 defer s.stopSignals() 原文保留。
+	if s.managed {
+		return
+	}
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
 	s.sigMu.Lock()
@@ -668,6 +712,9 @@ func (s *Session) watchSignals() {
 // stopSignals 通知信号 goroutine 退出，避免泄漏。
 // 置 nil 保证幂等：Connect 的 defer 与 Close 都可能调用，重复 close 会 panic。
 func (s *Session) stopSignals() {
+	if s.managed {
+		return
+	}
 	s.sigMu.Lock()
 	stop := s.sigStop
 	s.sigStop = nil
@@ -699,7 +746,9 @@ func (s *Session) Close() error {
 		}
 		s.stopSignals()
 
-		if s.stateOK {
+		// 托管模式保留 state 文件：Runner 会在断线后立即改写 reconnecting 状态，
+		// 重连间隙 status/disconnect/rescue 依赖 PID 持续可查。
+		if s.stateOK && !s.managed {
 			if err := state.Clear(); err != nil {
 				s.closeErr = fmt.Errorf("session: 清除状态失败: %w", err)
 			}
@@ -744,8 +793,12 @@ func (s *Session) Close() error {
 			}
 			s.policyMgr = nil
 		}
-		if err := daemon.RemovePID(); err != nil && s.closeErr == nil {
-			s.closeErr = fmt.Errorf("session: 清除 daemon PID 失败: %w", err)
+		// 托管模式保留 daemon PID 文件，避免重连间隙被第二次 -D 启动抢占；
+		// 最终退出时由 Runner.clearStateOnExit 统一补做。
+		if !s.managed {
+			if err := daemon.RemovePID(); err != nil && s.closeErr == nil {
+				s.closeErr = fmt.Errorf("session: 清除 daemon PID 失败: %w", err)
+			}
 		}
 	})
 	return s.closeErr

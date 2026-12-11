@@ -42,6 +42,15 @@ func runDisconnect(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("disconnect: 状态中 PID 非法")
 	}
 
+	// Q4：重连间隙期断开——state 持续存在且 PID 指向活进程，现有发信号路径照常工作。
+	// Runner 的进程级监听器会终止整轮重连循环并在退出时清 state，下方 !Exists() 轮询
+	// 自然结束；这里仅补充日志文案，主体轮询与死进程分支逐字不动。
+	if st.IsReconnectingState() {
+		logger.WithStage(logger.StageCmd).Infof(
+			"连接进程处于自动重连中（第 %d/%d 次），断开请求将终止整轮重连；等待状态清理",
+			st.ReconnectAttempt, st.ReconnectMaxAttempts)
+	}
+
 	// 通知连接进程走既有 cancel → Close → Restore 清理链路；绝不自行强杀。
 	if err := sendDisconnect(st.PID); err != nil {
 		// 真机事故修复：SIGTERM 发给已退出进程返回 "os: process already finished"。

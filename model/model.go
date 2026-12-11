@@ -42,9 +42,21 @@ type RouteView struct {
 	Active  bool   `json:"active"`
 }
 
+// 链路状态字符串常量。WebStatus.Status、state.ConnState.LinkStatus 共用同一组取值，
+// 便于把页面状态与落盘状态直接对照；ApplyStatus 与之正交，互不影响。
+const (
+	LinkStatusConnected    = "connected"
+	LinkStatusReconnecting = "reconnecting"
+	LinkStatusFailed       = "failed"
+)
+
 // WebStatus 是 GET /api/status 的状态快照 DTO。
-// 由 Session 写入进程内 atomic.Value（单写多读），Web handler 只读。
-// ApplyStatus 取值见 policy.ApplyStatus：applied/dirty/partial_reconnect/failed。
+// 由 Session 写入进程内 atomic.Value（单写多读），Web handler 只读；
+// 自动重连模式下由 reconnect.StatusProvider 稳定持有并覆盖链路元数据。
+//
+// Status 表示"链路态"（connected/reconnecting/failed），ApplyStatus 表示"策略态"
+// （applied/dirty/partial_reconnect/failed），两者正交：链路断开不代表策略失效。
+// Connected 一律由 Status==LinkStatusConnected 派生，避免两个布尔量相互矛盾。
 type WebStatus struct {
 	Connected   bool        `json:"connected"`
 	Server      string      `json:"server"`
@@ -58,6 +70,15 @@ type WebStatus struct {
 	Mode        string      `json:"mode"`
 	ApplyStatus string      `json:"apply_status"`
 	Routes      []RouteView `json:"routes"`
+
+	// ---- 自动重连链路元数据（v1.1，字段全 snake_case）----
+	// Status 取 LinkStatus* 常量；空串表示尚未建立连接/已正常断开。
+	Status               string `json:"status"`
+	ReconnectAttempt     int    `json:"reconnect_attempt"`
+	ReconnectMaxAttempts int    `json:"reconnect_max_attempts"`
+	// NextRetryInSec 是读取时刻距下次重试的剩余秒数（现算，不写盘）。
+	NextRetryInSec int    `json:"next_retry_in_sec"`
+	LastError      string `json:"last_error"` // 已经 SanitizeReason 脱敏，绝不含密码/token/cookie
 }
 
 // ApplyResultDTO 是策略切换/路由增删端点的结果 DTO。

@@ -71,12 +71,26 @@ func runRescue(cmd *cobra.Command, args []string) error {
 	} else {
 		aliveState, checkErr := rescueCheckProcess(st.PID)
 		if checkErr == nil && processalive.IsAlive(aliveState) {
-			if !rescueForce {
-				return fmt.Errorf("rescue: 连接进程 PID %d 仍在运行（%s），请先执行 govpn disconnect；"+
-					"rescue 不会破坏活跃连接（进程活着但已断网时用 govpn rescue --force）", st.PID, aliveState.String())
+			// Q4：重连态 + PID 存活时给更强警告。默认行为不变（仍拒绝、提示先 disconnect）；
+			// --force 明确告知会中断正在进行的自动重连并清除状态文件。
+			if st.IsReconnectingState() {
+				if !rescueForce {
+					return fmt.Errorf("rescue: 连接进程 PID %d 仍在自动重连中（第 %d/%d 次，%s），"+
+						"请先执行 govpn disconnect 终止重连；rescue 不会破坏活跃连接"+
+						"（进程活着但已断网时用 govpn rescue --force，会中断自动重连并清 state）",
+						st.PID, st.ReconnectAttempt, st.ReconnectMaxAttempts, aliveState.String())
+				}
+				fmt.Printf("警告: 连接进程 PID %d 正在自动重连中（第 %d/%d 次），--force 已指定："+
+					"强制清理会中断正在进行的自动重连并清除状态文件！\n",
+					st.PID, st.ReconnectAttempt, st.ReconnectMaxAttempts)
+			} else {
+				if !rescueForce {
+					return fmt.Errorf("rescue: 连接进程 PID %d 仍在运行（%s），请先执行 govpn disconnect；"+
+						"rescue 不会破坏活跃连接（进程活着但已断网时用 govpn rescue --force）", st.PID, aliveState.String())
+				}
+				fmt.Printf("警告: 连接进程 PID %d 仍在运行（%s），--force 已指定：强制清理会断开当前连接！\n",
+					st.PID, aliveState.String())
 			}
-			fmt.Printf("警告: 连接进程 PID %d 仍在运行（%s），--force 已指定：强制清理会断开当前连接！\n",
-				st.PID, aliveState.String())
 		}
 		fmt.Printf("状态文件记录 PID %d：%s\n", st.PID, aliveState.String())
 	}

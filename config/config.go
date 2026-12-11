@@ -34,6 +34,16 @@ const (
 	DefaultWebPort = 8300
 	// DefaultRouteMode 是默认路由策略；与 v1.7 行为一致（只走服务端下发网段）。
 	DefaultRouteMode = RouteModeTunnelOnly
+
+	// ---- 自动重连默认值（用户 Q1/Q3 裁决：默认开启，5 次 / 1s / 30s）----
+	// DefaultReconnectEnabled 为 true 表示默认走托管重连路径；
+	// 关闭路径由 CLI 的 --no-auto-reconnect 显式设置 cfg.Reconnect.Enabled=false。
+	DefaultReconnectEnabled        = true
+	DefaultReconnectInitialBackoff = 1  // 秒
+	DefaultReconnectMaxBackoff     = 30 // 秒
+	DefaultReconnectMaxAttempts    = 5
+	// MaxReconnectAttempts 是 --reconnect-max-attempts 允许的上限，防止重连风暴。
+	MaxReconnectAttempts = 100
 )
 
 // 路由策略字符串常量。config 层不 import policy（保持底座依赖方向单向），
@@ -82,6 +92,20 @@ type Config struct {
 	LogFile string
 	// RouteMode 是初始路由策略，取值为 RouteMode* 常量之一。
 	RouteMode string
+
+	// Reconnect 是自动重连参数。零值表示"未显式配置"，
+	// 数值字段由 ReconnectCfg() 回退到默认值；Enabled 的零值 false 表示显式关闭，
+	// 需要开启时由 Default() 或 CLI 填充 DefaultReconnectEnabled。
+	Reconnect ReconnectConfig
+}
+
+// ReconnectConfig 是自动重连的运行参数；字段全部为非敏感值，允许进入日志与 state。
+// 退避公式 d(n)=min(initial_backoff*2^(n-1), max_backoff)，无 jitter。
+type ReconnectConfig struct {
+	Enabled        bool `json:"enabled"`
+	InitialBackoff int  `json:"initial_backoff"`
+	MaxBackoff     int  `json:"max_backoff"`
+	MaxAttempts    int  `json:"max_attempts"`
 }
 
 // WebConfig 是 Web/daemon 相关配置的有效值视图（已应用默认回退与规范化）。
@@ -106,7 +130,39 @@ func Default() *Config {
 		Listen:      DefaultWebListen,
 		Port:        DefaultWebPort,
 		RouteMode:   DefaultRouteMode,
+		Reconnect:   DefaultReconnectConfig(),
 	}
+}
+
+// DefaultReconnectConfig 返回重连配置的默认值副本。
+// 单独导出便于 CLI / Runner / 测试复用同一组常量，避免各处硬编码。
+func DefaultReconnectConfig() ReconnectConfig {
+	return ReconnectConfig{
+		Enabled:        DefaultReconnectEnabled,
+		InitialBackoff: DefaultReconnectInitialBackoff,
+		MaxBackoff:     DefaultReconnectMaxBackoff,
+		MaxAttempts:    DefaultReconnectMaxAttempts,
+	}
+}
+
+// ReconnectCfg 返回自动重连的有效值视图：零值按架构约定回退到默认值，
+// 保证历史调用方直接构造 Config{}（未走 Default()）时 Validate 依然通过。
+// Enabled 不做回退：零值 false 明确表示未显式启用，避免悄悄打开重连改变旧行为。
+func (c *Config) ReconnectCfg() ReconnectConfig {
+	if c == nil {
+		return DefaultReconnectConfig()
+	}
+	rc := c.Reconnect
+	if rc.InitialBackoff == 0 {
+		rc.InitialBackoff = DefaultReconnectInitialBackoff
+	}
+	if rc.MaxBackoff == 0 {
+		rc.MaxBackoff = DefaultReconnectMaxBackoff
+	}
+	if rc.MaxAttempts == 0 {
+		rc.MaxAttempts = DefaultReconnectMaxAttempts
+	}
+	return rc
 }
 
 // EffectiveUserAgent 返回实际应写入 HTTP 请求的 User-Agent。
@@ -206,6 +262,21 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("参数校验: --listen %q 不是合法的监听地址（应为 IP 或主机名，端口请用 --port 单独指定）", wc.Listen)
 		}
 	}
+
+	// ---- 自动重连参数校验（零值已由 ReconnectCfg 回退，不影响历史配置）----
+	rc := c.ReconnectCfg()
+	if rc.InitialBackoff < 1 || rc.InitialBackoff > MaxReconnectAttempts*10 {
+		return fmt.Errorf("参数校验: --reconnect-initial-backoff 必须在 1..%d 之间，当前为 %d", MaxReconnectAttempts*10, rc.InitialBackoff)
+	}
+	if rc.MaxBackoff < 1 || rc.MaxBackoff > 3600 {
+		return fmt.Errorf("参数校验: --reconnect-max-backoff 必须在 1..3600 之间，当前为 %d", rc.MaxBackoff)
+	}
+	if rc.InitialBackoff > rc.MaxBackoff {
+		return fmt.Errorf("参数校验: --reconnect-initial-backoff (%d) 不能大于 --reconnect-max-backoff (%d)", rc.InitialBackoff, rc.MaxBackoff)
+	}
+	if rc.MaxAttempts < 1 || rc.MaxAttempts > MaxReconnectAttempts {
+		return fmt.Errorf("参数校验: --reconnect-max-attempts 必须在 1..%d 之间，当前为 %d", MaxReconnectAttempts, rc.MaxAttempts)
+	}
 	return nil
 }
 
@@ -272,9 +343,11 @@ func (c *Config) Redacted() string {
 		token = "***"
 	}
 	wc := c.WebCfg()
-	return fmt.Sprintf("server=%s auth=%s username=%s password=%s cert=%s key=%s fingerprint=%s dtls=%t insecure=%t ca=%s mtu=%d ua=%s daemon=%t web=%t listen=%s port=%d route_mode=%s token=%s token_file=%s log_file=%s",
+	rc := c.ReconnectCfg()
+	return fmt.Sprintf("server=%s auth=%s username=%s password=%s cert=%s key=%s fingerprint=%s dtls=%t insecure=%t ca=%s mtu=%d ua=%s daemon=%t web=%t listen=%s port=%d route_mode=%s token=%s token_file=%s log_file=%s reconnect_enabled=%t reconnect_initial_backoff=%d reconnect_max_backoff=%d reconnect_max_attempts=%d",
 		c.ServerAddr(), c.Auth, c.Username, pwd, c.CertFile, c.KeyFile, c.Fingerprint, c.DTLS, c.Insecure, c.CAFile, c.MTU, c.EffectiveUserAgent(),
-		c.Daemon, c.Web, wc.Listen, wc.Port, wc.RouteMode, token, c.TokenFile, c.LogFile)
+		c.Daemon, c.Web, wc.Listen, wc.Port, wc.RouteMode, token, c.TokenFile, c.LogFile,
+		rc.Enabled, rc.InitialBackoff, rc.MaxBackoff, rc.MaxAttempts)
 }
 
 // RedactedClone 返回配置的深拷贝（值语义），其中 Password 与 Token 已清空，

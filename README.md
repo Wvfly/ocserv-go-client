@@ -39,6 +39,7 @@
   - [Linux 断网急救](#linux-断网急救)
   - [FAQ](#faq)
 - [⚙️ 后台守护与服务化](#-后台守护与服务化)
+- [🔁 自动重连](#-自动重连)
 - [🖥️ 平台支持](#-平台支持)
 - [🚧 已知限制](#-已知限制)
 
@@ -314,6 +315,10 @@ sudo ./govpn connect -s ... -u alice --password-stdin \
 | `--mtu` | 否 | 1406 | 隧道 MTU |
 | `--useragent` | 否 | Cisco AnyConnect VPN Agent | HTTP User-Agent（伪装 AnyConnect） |
 | `--route-mode` | 否 | tunnel_only | 路由策略，见[下表](#五种模式对比) |
+| `--no-auto-reconnect` | 否 | 关闭 | **关闭**自动重连（默认开启）；给出后完全回退为单次连接、断线即退出 |
+| `--reconnect-initial-backoff` | 否 | 1 | 自动重连退避初值（秒） |
+| `--reconnect-max-backoff` | 否 | 30 | 自动重连退避封顶（秒） |
+| `--reconnect-max-attempts` | 否 | 5 | 最大重连次数（1..100），5 次 = 首轮之外最多 5 次重连 |
 | `--daemon, -D` | 否 | 关闭 | 后台守护，父进程启动常驻子进程后立即返回 |
 | `--web` | 否 | 随 -D | 启用内置 Web 管理页（-D 时默认开，`--web=false` 关闭） |
 | `--listen` | 否 | 127.0.0.1 | Web 监听地址 |
@@ -342,7 +347,7 @@ sudo ./govpn connect -s ... -u alice --password-stdin \
 | 2 | 参数校验失败 |
 | 3 | 权限不足（需 root / CAP_NET_ADMIN / Windows 管理员） |
 | 4 | 认证失败（含 MFA/challenge 不支持） |
-| 5 | 网络 / 连接错误 |
+| 5 | 网络 / 连接错误（含自动重连次数耗尽：5 次重连全部失败后放弃退出） |
 | 6 | 隧道 / TUN 建立失败（含 wintun.dll 缺失/位数错误） |
 | 7 | 平台不支持 |
 
@@ -579,6 +584,29 @@ Windows 的 `-D` 是降级实现（DETACHED 自重启），生产服务化能力
 
 ---
 
+## 🔁 自动重连
+
+连接建立后若发生**异常断线**（服务端踢线、链路读写失败等），客户端**默认自动重连**；
+**用户主动断开**（`Ctrl+C`、`govpn disconnect`、`rescue --force` 中断）则不会触发重连，直接退出。
+
+- **默认开启**：绝大多数场景无需额外配置即可享受自动重连。需要旧版「单次连接、断线即退出」行为时，加 `--no-auto-reconnect` 完全回退。
+- **指数退避**：重连间隔按 `1 / 2 / 4 / 8 / 16` 秒递增（初值 `--reconnect-initial-backoff`，封顶 `--reconnect-max-backoff`，无随机抖动），计时从断线清理完成后开始。
+- **次数上限**：`--reconnect-max-attempts` 默认 `5`，表示**首轮之外最多 5 次重连**（连同首轮共 6 次连接尝试）；5 次退避累计约 31 秒仍失败即**放弃**，进程以[退出码 `5`](#-退出码)结束。
+- **每轮重建**：每轮新建会话、重新认证并重建 CSTP/TUN/路由全链路，不复用会话 cookie；失败原因经脱敏后写入状态文件与日志，绝不含密码 / token / cookie。认证失败等确定性错误不进入重连循环，避免触发账号锁定。
+- **重连期命令可用**：退避间隙状态文件持续存在且 PID 指向活进程，`govpn status` 显示「重连中(第 N/5 次)」及下次重试剩余秒数 / 上次原因；`govpn disconnect` 会终止整轮重连；`Ctrl+C`/`SIGTERM` 在轮内和间隙均随时可中止。
+- **Web 重连态**：内置管理页徽标在重连中显示琥珀色「重连中(第 N/M 次)」并附倒计时与上次原因，失败时显示「重连失败（已放弃）」；页面链路态（`status`）与策略态（`apply_status`）正交展示，互不覆盖。
+
+```bash
+# 调整退避初值/封顶与最大次数
+govpn connect -s vpn.example.com -u alice --password-stdin \
+  --reconnect-initial-backoff 2 --reconnect-max-backoff 20 --reconnect-max-attempts 8
+
+# 关闭自动重连（回退为单次连接，断线即退出）
+govpn connect -s vpn.example.com -u alice --password-stdin --no-auto-reconnect
+```
+
+---
+
 ## 🖥️ 平台支持
 
 | 平台 | 状态 | 路由实现 |
@@ -597,7 +625,7 @@ Windows 的 `-D` 是降级实现（DETACHED 自重启），生产服务化能力
 - **证书校验默认开启**；`--insecure` 仅用于排障，生产请用 `--ca-file`。
 - **DTLS 为 P1**：cipher/session-id 与不同 ocserv 版本兼容性需真实网关实测（pion/dtls）；协商失败会 Warn 并回退 CSTP。
 - **MFA/challenge 本期不支持**：认证层预留 `ChallengeResponder`，默认返回明确错误（退出码 4）。
-- **split tunnel 仅预留数据结构**（`Excluded`/`Route`）；IPv6、代理、kill-switch、自动重连、配置文件均为 P2 扩展位。
+- **split tunnel 仅预留数据结构**（`Excluded`/`Route`）；IPv6、代理、kill-switch、配置文件仍为 P2 扩展位。自动重连已落地，详见[自动重连](#-自动重连)（默认开启，`--no-auto-reconnect` 可关闭）。
 - **DNS 改写**：Linux 以备份/恢复 `/etc/resolv.conf` 为主，`systemd-resolved` 环境可能被外部覆盖。
 - **状态文件路径**：默认 `/run/govpn/state.json`，可用 `GOVPN_STATE_PATH` 覆盖。
 - **Windows 非单二进制**：依赖官方签名 `wintun.dll`（与 exe 同目录），0.14.1 amd64 从 <https://www.wintun.net/> 获取；

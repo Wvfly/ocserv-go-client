@@ -163,6 +163,88 @@ func TestAuthAndStatusEnvelope(t *testing.T) {
 	}
 }
 
+// TestStatusReconnectFieldsJSONContract 验证 GET /api/status 的 5 个自动重连链路字段
+// 以 snake_case json tag 输出、取值正确，且响应中绝不出现 PascalCase 键
+// （对齐 §3.4 与 web/contract_test.go 的前端字段守护）。
+func TestStatusReconnectFieldsJSONContract(t *testing.T) {
+	srv, st, _ := newTestServer(t, "")
+	// 重连中快照：链路态 reconnecting，策略态仍 applied（二者正交，互不覆盖）。
+	st.status = model.WebStatus{
+		Connected:            false, // Status != connected 时派生为 false
+		Server:               "vpn.example.com:443",
+		LocalIP:              "172.25.4.15",
+		Status:               model.LinkStatusReconnecting,
+		ReconnectAttempt:     3,
+		ReconnectMaxAttempts: 5,
+		NextRetryInSec:       4,
+		LastError:            "读取超时（已脱敏，不含任何凭据）",
+		ApplyStatus:          "applied",
+	}
+
+	rec := doRequest(t, srv.Handler(), http.MethodGet, "/api/status", "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/status = %d: %s", rec.Code, rec.Body.String())
+	}
+	env := decodeEnvelope(t, rec)
+	if env.Code != 0 || env.Data == nil {
+		t.Fatalf("/api/status 信封异常: %+v", env)
+	}
+
+	dataBytes, err := json.Marshal(env.Data)
+	if err != nil {
+		t.Fatalf("序列化 /api/status data 失败: %v", err)
+	}
+	var got map[string]interface{}
+	if err := json.Unmarshal(dataBytes, &got); err != nil {
+		t.Fatalf("解析 /api/status data 失败: %v", err)
+	}
+
+	// snake_case tag 与取值断言；数字经 JSON 往返后为 float64。
+	for _, tc := range []struct {
+		key  string
+		want interface{}
+	}{
+		{"status", model.LinkStatusReconnecting},
+		{"reconnect_attempt", float64(3)},
+		{"reconnect_max_attempts", float64(5)},
+		{"next_retry_in_sec", float64(4)},
+		{"last_error", "读取超时（已脱敏，不含任何凭据）"},
+		{"connected", false},
+		{"apply_status", "applied"}, // 策略态未被链路态覆盖
+	} {
+		v, ok := got[tc.key]
+		if !ok {
+			t.Errorf("WebStatus JSON 缺少字段 %q: %s", tc.key, dataBytes)
+			continue
+		}
+		if v != tc.want {
+			t.Errorf("WebStatus JSON 字段 %q = %v, 期望 %v", tc.key, v, tc.want)
+		}
+	}
+
+	// 禁止 PascalCase 键混入：前端以 snake_case 读取，PascalCase 会得到 undefined。
+	for _, bad := range []string{
+		"Status", "ReconnectAttempt", "ReconnectMaxAttempts",
+		"NextRetryInSec", "LastError", "Connected", "ApplyStatus",
+	} {
+		if _, ok := got[bad]; ok {
+			t.Errorf("WebStatus JSON 出现 PascalCase 键 %q（应为 snake_case）: %s", bad, dataBytes)
+		}
+	}
+
+	// 失败态：Status=failed，Connected 仍为 false，字段同样齐全。
+	st.status.Status = model.LinkStatusFailed
+	st.status.LastError = "自动重连次数耗尽"
+	st.status.NextRetryInSec = 0
+	rec = doRequest(t, srv.Handler(), http.MethodGet, "/api/status", "", "")
+	env = decodeEnvelope(t, rec)
+	dataBytes, _ = json.Marshal(env.Data)
+	if !strings.Contains(string(dataBytes), `"status":"failed"`) ||
+		!strings.Contains(string(dataBytes), `"last_error":"自动重连次数耗尽"`) {
+		t.Errorf("failed 态 JSON 契约不符: %s", dataBytes)
+	}
+}
+
 // TestPolicyEndpoints 验证策略切换校验（未知 mode、global 二次确认）与 Controller 调用。
 func TestPolicyEndpoints(t *testing.T) {
 	srv, _, ctl := newTestServer(t, "")

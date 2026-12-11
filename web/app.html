@@ -71,6 +71,12 @@
   .badge.on .dot{background:var(--green)}
   .badge.off{color:#b8423a;border-color:rgba(184,66,58,.32);background:var(--red-soft)}
   .badge.off .dot{background:#c0392b}
+  /* 链路态徽标（与策略态正交）：重连中=琥珀+呼吸点，失败=深红；沿用现有语义色变量，风格与 on/off 一致 */
+  .badge.reconnecting{color:var(--amber-warm-d);border-color:rgba(176,131,52,.38);background:var(--amber-warm-soft)}
+  .badge.reconnecting .dot{background:var(--amber-warm);animation:govpn-blink 1s ease-in-out infinite}
+  .badge.failed{color:#96342f;border-color:rgba(184,66,58,.42);background:var(--red-soft)}
+  .badge.failed .dot{background:#b8423a}
+  @keyframes govpn-blink{0%,100%{opacity:1}50%{opacity:.35}}
 
   /* ---------- layout ---------- */
   main{padding-top:24px}
@@ -201,6 +207,19 @@
   .note-label{color:var(--faint);white-space:nowrap}
   .note-text{color:var(--text)}
 
+  /* ---------- 重连详情条 ---------- */
+  /* 紧跟连接状态六宫格，仅 reconnecting/failed 显示；倒计时与上次原因均为后端脱敏后的纯文本 */
+  .reconnect-note{
+    display:flex;align-items:flex-start;gap:9px;font-size:12px;color:var(--amber-warm-d);
+    padding:9px 12px;margin-top:14px;background:var(--amber-warm-soft);
+    border:1px solid var(--border);border-left:3px solid var(--amber-warm);
+    border-radius:var(--radius-sm);line-height:1.5
+  }
+  .reconnect-note.failed{color:var(--red-d);background:var(--red-soft);border-left-color:var(--red)}
+  .reconnect-dot{width:6px;height:6px;border-radius:50%;background:var(--amber-warm);flex:0 0 auto;
+    margin-top:5px;animation:govpn-blink 1s ease-in-out infinite}
+  .reconnect-note.failed .reconnect-dot{background:var(--red);animation:none}
+
   /* ---------- table ---------- */
   .apply-state{font-size:12px;color:var(--muted);display:flex;align-items:center;gap:7px}
   .apply-state .s-dot{width:7px;height:7px;border-radius:50%;background:var(--teal)}
@@ -312,6 +331,10 @@
       <div class="metric"><div class="k">MTU</div><div class="v" id="mMtu">—</div></div>
       <div class="metric"><div class="k">连接时长</div><div class="v" id="mUptime">—</div></div>
       <div class="metric"><div class="k">流量统计</div><div class="v" style="font-size:13px" id="mTraffic">—</div></div>
+    </div>
+    <!-- 重连详情：仅链路态为 reconnecting/failed 时显示；与下方策略态 ApplyStatus 正交，互不覆盖 -->
+    <div class="reconnect-note" id="reconnectNote" style="display:none">
+      <span class="reconnect-dot"></span><span id="reconnectNoteText"></span>
     </div>
   </section>
 
@@ -584,11 +607,47 @@
     return p(Math.floor(sec/3600))+":"+p(Math.floor(sec%3600/60))+":"+p(sec%60);
   }
 
+  // 链路态徽标与重连详情只由 status.status（snake_case）驱动：
+  //   connected    → 绿色「已连接」
+  //   reconnecting → 琥珀「重连中(第 N/M 次)」+ 倒计时 + 脱敏后的上次原因
+  //   failed       → 深红「重连失败（已放弃）」+ 上次原因
+  // 空串/缺失表示旧版后端或尚未建连，回退到 connected 布尔，保持向后兼容。
+  // 注意：status.status 是链路态，status.apply_status 是策略态，二者正交、互不覆盖。
+  function renderLinkBadge(on){
+    const note = $("reconnectNote");
+    const link = status.status || "";
+    if(link === "reconnecting"){
+      const n = Number(status.reconnect_attempt) || 0;
+      const m = Number(status.reconnect_max_attempts) || 5;
+      const sec = Math.max(0, Math.floor(Number(status.next_retry_in_sec) || 0));
+      $("statusBadge").className = "badge reconnecting";
+      $("statusBadgeText").textContent = "重连中(第 " + n + "/" + m + " 次)";
+      note.className = "reconnect-note";
+      note.style.display = "flex";
+      $("reconnectNoteText").textContent =
+        "第 " + n + "/" + m + " 次重连进行中 · " + sec + "s 后重试" +
+        (status.last_error ? " · 上次原因：" + status.last_error : "");
+      return;
+    }
+    if(link === "failed"){
+      $("statusBadge").className = "badge failed";
+      $("statusBadgeText").textContent = "重连失败（已放弃）";
+      note.className = "reconnect-note failed";
+      note.style.display = "flex";
+      $("reconnectNoteText").textContent =
+        "自动重连已放弃，连接不会恢复" +
+        (status.last_error ? " · 上次原因：" + status.last_error : "");
+      return;
+    }
+    $("statusBadge").className = "badge " + (on ? "on" : "off");
+    $("statusBadgeText").textContent = on ? "已连接" : "未连接";
+    note.style.display = "none";
+  }
+
   function renderStatus(){
     if(!status) return;
     const on = !!status.connected;
-    $("statusBadge").className = "badge " + (on ? "on" : "off");
-    $("statusBadgeText").textContent = on ? "已连接" : "未连接";
+    renderLinkBadge(on);
     $("mServer").textContent = status.server || "—";
     $("mIp").textContent = status.local_ip || "—";
     $("mTunnel").textContent = status.tunnel ? String(status.tunnel).toUpperCase() : "—";
@@ -609,6 +668,8 @@
     ["mServer","mIp","mMtu","mUptime"].forEach(id=>$(id).textContent="—");
     $("mTunnel").textContent = "—";
     $("mTraffic").textContent = "—";
+    // 拉取失败时清掉上一次残留的重连/失败态详情，避免显示过期倒计时。
+    $("reconnectNote").style.display = "none";
     setChartsFrozen(true);
   }
 

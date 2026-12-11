@@ -19,6 +19,13 @@ const defaultStatePath = "/run/govpn/state.json"
 // ErrNotFound 表示状态文件不存在（未连接）。
 var ErrNotFound = errors.New("未找到连接状态文件（当前未连接）")
 
+// 链路状态字符串常量，与 model.LinkStatus* / WebStatus.Status 共用同一组取值。
+const (
+	LinkConnected    = "connected"
+	LinkReconnecting = "reconnecting"
+	LinkFailed       = "failed"
+)
+
 // WebInfo 记录内置 Web 管理页的运行信息（零值表示未启用）。
 // 注意：token 等敏感信息永不写入 state 文件，这里只记录监听参数。
 type WebInfo struct {
@@ -46,6 +53,26 @@ type ConnState struct {
 	Mode string `json:"mode,omitempty"`
 	// ApplyStatus 是最近一次策略应用状态（applied/dirty/partial_reconnect/failed）。
 	ApplyStatus string `json:"apply_status,omitempty"`
+
+	// ---- 自动重连链路字段（v1.1，全部零值兼容旧状态文件）----
+	// LinkStatus 取值见 Link* 常量；空串表示旧版 state 或正常已连接（兼容读取）。
+	LinkStatus string `json:"link_status,omitempty"`
+	// ReconnectAttempt / ReconnectMaxAttempts 描述当前重连轮次，成功连接后清零。
+	ReconnectAttempt     int `json:"reconnect_attempt,omitempty"`
+	ReconnectMaxAttempts int `json:"reconnect_max_attempts,omitempty"`
+	// NextRetryAt 是下次重试的绝对时刻（time.RFC3339）；空串表示不在退避等待中。
+	// 用绝对时刻而非倒计时整数：status 读取时 time.Until 现算，无需 Runner 每秒写盘。
+	NextRetryAt string `json:"next_retry_at,omitempty"`
+	// LastError 已经 SanitizeReason 脱敏并截断至 200 字符，绝不含密码/token/cookie。
+	LastError string `json:"last_error,omitempty"`
+	// UpdatedAt 是本状态最后写入时刻（time.RFC3339），排障与陈旧判定用。
+	UpdatedAt string `json:"updated_at,omitempty"`
+}
+
+// IsReconnectingState 判定该 state 是否处于重连中（纯函数，nil 安全）。
+// 仅 LinkStatus 精确等于 LinkReconnecting 才返回 true，空串视为旧文件/正常态。
+func (s *ConnState) IsReconnectingState() bool {
+	return s != nil && s.LinkStatus == LinkReconnecting
 }
 
 // Path 返回状态文件路径。可用 GOVPN_STATE_PATH 覆盖以便测试/非标准环境。

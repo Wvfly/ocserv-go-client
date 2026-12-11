@@ -195,3 +195,131 @@ func TestConcurrentSavesOnMissingParentDir(t *testing.T) {
 		t.Errorf("并发 Save 后锁文件应释放, stat err=%v", err)
 	}
 }
+
+// TestLoadLegacyStateWithoutLinkFields 验证旧版 state 文件（无重连字段）仍可读取，
+// 且新增字段为零值——这是 v1.1 "零值兼容旧文件" 的核心契约。
+func TestLoadLegacyStateWithoutLinkFields(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy-state.json")
+	t.Setenv("GOVPN_STATE_PATH", path)
+	legacy := `{"pid":4242,"server":"vpn.example.com:443","local_ip":"10.8.0.6","tunnel":"cstp","mtu":1406,"web":{"enabled":false},"mode":"tunnel_only"}`
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatalf("写旧版状态文件失败: %v", err)
+	}
+	got, err := Load()
+	if err != nil {
+		t.Fatalf("旧版状态文件应可读取: %v", err)
+	}
+	if got.PID != 4242 || got.Server != "vpn.example.com:443" || got.Tunnel != "cstp" {
+		t.Fatalf("旧字段读取错误: %+v", got)
+	}
+	if got.LinkStatus != "" || got.ReconnectAttempt != 0 || got.ReconnectMaxAttempts != 0 ||
+		got.NextRetryAt != "" || got.LastError != "" || got.UpdatedAt != "" {
+		t.Fatalf("旧文件新字段应为零值: %+v", got)
+	}
+	if got.IsReconnectingState() {
+		t.Error("旧文件不应被判为重连中")
+	}
+}
+
+func TestReconnectFieldsRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	t.Setenv("GOVPN_STATE_PATH", path)
+	want := sampleState()
+	want.LinkStatus = LinkReconnecting
+	want.ReconnectAttempt = 3
+	want.ReconnectMaxAttempts = 5
+	want.NextRetryAt = "2026-12-10T12:00:10Z"
+	want.LastError = "连接被对端关闭（原因已脱敏）"
+	want.UpdatedAt = "2026-12-10T12:00:00Z"
+	if err := Save(want); err != nil {
+		t.Fatalf("Save 失败: %v", err)
+	}
+	got, err := Load()
+	if err != nil {
+		t.Fatalf("Load 失败: %v", err)
+	}
+	if got.LinkStatus != want.LinkStatus || got.ReconnectAttempt != want.ReconnectAttempt ||
+		got.ReconnectMaxAttempts != want.ReconnectMaxAttempts || got.NextRetryAt != want.NextRetryAt ||
+		got.LastError != want.LastError || got.UpdatedAt != want.UpdatedAt {
+		t.Fatalf("重连字段 round-trip 失败: got=%+v want=%+v", got, want)
+	}
+	if !got.IsReconnectingState() {
+		t.Error("LinkStatus=reconnecting 应判定为重连中")
+	}
+}
+
+func TestReconnectFieldJSONTagsAreSnakeCase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	t.Setenv("GOVPN_STATE_PATH", path)
+	if err := Save(sampleState()); err != nil {
+		t.Fatalf("Save 失败: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("读状态文件失败: %v", err)
+	}
+	text := string(data)
+	for _, key := range []string{
+		`"link_status"`,
+		`"reconnect_attempt"`,
+		`"reconnect_max_attempts"`,
+		`"next_retry_at"`,
+		`"last_error"`,
+		`"updated_at"`,
+	} {
+		// 这些字段带 omitempty，旧样本为零值可能不落盘；用带全字段的样本再断言。
+		if !strings.Contains(text, key) {
+			t.Logf("零值样本中未出现 %s（omitempty 预期行为）", key)
+		}
+	}
+	full := sampleState()
+	full.LinkStatus = LinkReconnecting
+	full.ReconnectAttempt = 1
+	full.ReconnectMaxAttempts = 5
+	full.NextRetryAt = "2026-12-10T12:00:10Z"
+	full.LastError = "reason"
+	full.UpdatedAt = "2026-12-10T12:00:00Z"
+	if err := Save(full); err != nil {
+		t.Fatalf("Save 失败: %v", err)
+	}
+	data, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("读状态文件失败: %v", err)
+	}
+	for _, key := range []string{
+		`"link_status"`, `"reconnect_attempt"`, `"reconnect_max_attempts"`,
+		`"next_retry_at"`, `"last_error"`, `"updated_at"`,
+	} {
+		if !strings.Contains(string(data), key) {
+			t.Errorf("状态文件缺少 snake_case 字段 %s: %s", key, string(data))
+		}
+	}
+	for _, forbidden := range []string{`"linkStatus"`, `"reconnectAttempt"`, `"nextRetryAt"`, `"lastError"`, `"updatedAt"`} {
+		if strings.Contains(string(data), forbidden) {
+			t.Errorf("状态文件出现驼峰字段 %s", forbidden)
+		}
+	}
+}
+
+func TestIsReconnectingStateTableDriven(t *testing.T) {
+	tests := []struct {
+		name string
+		st   *ConnState
+		want bool
+	}{
+		{name: "nil 接收者", st: nil, want: false},
+		{name: "空状态", st: &ConnState{}, want: false},
+		{name: "旧文件空链路态", st: &ConnState{PID: 1}, want: false},
+		{name: "已连接", st: &ConnState{LinkStatus: LinkConnected}, want: false},
+		{name: "失败", st: &ConnState{LinkStatus: LinkFailed}, want: false},
+		{name: "重连中", st: &ConnState{LinkStatus: LinkReconnecting}, want: true},
+		{name: "大小写不匹配", st: &ConnState{LinkStatus: "RECONNECTING"}, want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.st.IsReconnectingState(); got != tc.want {
+				t.Fatalf("IsReconnectingState() = %t, 期望 %t", got, tc.want)
+			}
+		})
+	}
+}

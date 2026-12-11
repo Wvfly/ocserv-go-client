@@ -220,3 +220,96 @@ func TestRescuePlatformFallback(t *testing.T) {
 		t.Fatal("降级平台仍应清除 state")
 	}
 }
+
+// ---- Q4：重连态下的 rescue 语义 ----
+
+// setupRescueReconnectingEnv 注入重连态 state + 存活判定，返回 fake cleaner 供断言。
+func setupRescueReconnectingEnv(t *testing.T, pid int, dead bool) *fakeResidualCleaner {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("GOVPN_STATE_PATH", filepath.Join(dir, "state.json"))
+	t.Setenv("GOVPN_DIAGNOSTICS_PATH", filepath.Join(dir, "diagnostics.log"))
+	if err := state.Save(&state.ConnState{
+		PID: pid, Server: "vpn.example.com:443",
+		LinkStatus: state.LinkReconnecting, ReconnectAttempt: 3, ReconnectMaxAttempts: 5,
+	}); err != nil {
+		t.Fatalf("保存重连态测试状态失败: %v", err)
+	}
+	fake := &fakeResidualCleaner{report: diagnostics.CleanReport{}}
+	origCleaner, origCheck, origForce := rescueCleaner, rescueCheckProcess, rescueForce
+	rescueForce = false
+	rescueCleaner = func() (platform.ResidualCleaner, bool) { return fake, true }
+	rescueCheckProcess = func(int) (processalive.State, error) {
+		if dead {
+			return processalive.Gone, nil
+		}
+		return processalive.Alive, nil
+	}
+	t.Cleanup(func() {
+		rescueCleaner, rescueCheckProcess, rescueForce = origCleaner, origCheck, origForce
+	})
+	return fake
+}
+
+// TestRescueReconnectingAliveRefusesByDefault 覆盖重连态 + PID 存活：
+// 默认仍拒绝，警告包含重连次数与"先 disconnect"指引，不清 state、不触发清理。
+func TestRescueReconnectingAliveRefusesByDefault(t *testing.T) {
+	fake := setupRescueReconnectingEnv(t, 4242, false)
+	err := runRescue(&cobra.Command{}, nil)
+	if err == nil {
+		t.Fatal("重连态存活时默认应拒绝")
+	}
+	for _, token := range []string{"自动重连中", "第 3/5 次", "govpn disconnect"} {
+		if !strings.Contains(err.Error(), token) {
+			t.Errorf("拒绝文案缺少 %q: %s", token, err.Error())
+		}
+	}
+	if fake.calls != 0 {
+		t.Fatal("默认拒绝时不得触发清理")
+	}
+	if !state.Exists() {
+		t.Fatal("默认拒绝时不得清除 state")
+	}
+}
+
+// TestRescueReconnectingForceWarns 覆盖重连态 + --force：明确告知会中断自动重连并清 state。
+func TestRescueReconnectingForceWarns(t *testing.T) {
+	fake := setupRescueReconnectingEnv(t, 3526, false)
+	rescueForce = true
+	out := captureCommandStdout(t, func() {
+		if err := runRescue(&cobra.Command{}, nil); err != nil {
+			t.Fatalf("--force 重连态 rescue 失败: %v", err)
+		}
+	})
+	if fake.calls != 1 {
+		t.Fatalf("--force 应执行一次清理, calls=%d", fake.calls)
+	}
+	if state.Exists() {
+		t.Fatal("--force 清理后 state 应被清除")
+	}
+	for _, token := range []string{"第 3/5 次", "会中断正在进行的自动重连", "清除状态文件"} {
+		if !strings.Contains(out, token) {
+			t.Errorf("--force 警告缺少 %q: %s", token, out)
+		}
+	}
+}
+
+// TestRescueReconnectingPIDGone 覆盖重连态但 PID Gone：按既有存活判定走清理分支，
+// 不出现重连态强警告（进程已死分支零回归）。
+func TestRescueReconnectingPIDGone(t *testing.T) {
+	fake := setupRescueReconnectingEnv(t, 71926, true)
+	out := captureCommandStdout(t, func() {
+		if err := runRescue(&cobra.Command{}, nil); err != nil {
+			t.Fatalf("PID Gone 的 rescue 应成功: %v", err)
+		}
+	})
+	if fake.calls != 1 {
+		t.Fatalf("PID Gone 应正常清理, calls=%d", fake.calls)
+	}
+	if state.Exists() {
+		t.Fatal("PID Gone 清理后 state 应被清除")
+	}
+	if strings.Contains(out, "会中断正在进行的自动重连") {
+		t.Errorf("PID Gone 不应出现重连态强警告: %s", out)
+	}
+}

@@ -126,7 +126,8 @@ func PlanFullTunnel(full bool, serverRoutes []model.Route, serverIP net.IP, orig
 // （PlanHasDefaultV4 返回 false），非法/未知 mode 一律安全降级为 tunnel_only。
 //
 // serverIP 作为显式参数传入：Linux 主表方案必须把它作为 /32 例外钉在物理网关上，
-// 否则默认路由一旦生效，CSTP 控制通道会被劫持导致掉线。Windows 降级分支不使用它（零回退）。
+// 否则默认路由一旦生效，CSTP 控制通道会被劫持导致掉线。Windows 降级分支（cap 全零）
+// 同样把服务端 /32 放在例外最前，与 Linux 对齐；仅 serverIP 缺失/非法时零回退、不伪造 /32。
 func BuildPlan(mode string, serverRoutes, userRoutes []model.Route,
 	lanExcludes []string, tunIP, physIP, physGW, serverIP net.IP, cap PlatformCapability) RoutePlan {
 	requested := strings.ToLower(strings.TrimSpace(mode))
@@ -215,8 +216,16 @@ func BuildPlan(mode string, serverRoutes, userRoutes []model.Route,
 	plan.DefaultRoute = defaultRouteV4Ptr()
 	plan.TunnelRoutes = merged
 	plan.NeedReconnect = true
+	// 与 Linux 主表方案对齐：服务端 /32 必须排在最前，控制通道先于默认路由钉物理网关。
+	// serverIP 缺失/非法时零回退（不伪造 /32）；LAN 例外仅在 exclude 类策略追加。
+	excludes := make([]model.Route, 0, len(lanExcludes)+1)
+	if pin := buildServerPinRoute(serverIP, physGW); pin != nil {
+		excludes = append(excludes, *pin)
+	}
 	if isExcludeGlobalMode(effective) {
-		excludes := buildLANExcludeRoutes(lanExcludes, physGW)
+		excludes = append(excludes, buildLANExcludeRoutes(lanExcludes, physGW)...)
+	}
+	if len(excludes) > 0 {
 		plan.ExcludeRoutes = excludes
 		plan.ExceptionRoutes = append([]model.Route(nil), excludes...)
 	}

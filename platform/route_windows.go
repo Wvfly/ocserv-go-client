@@ -137,7 +137,10 @@ func (p *windowsPlatform) readSystemRouteEntries() []netshRouteEntry {
 //
 // 删除一律复用 buildRouteArgs("delete", 原始 CIDR, 本次接口, 本次网关)：netsh 只删
 // prefix/interface/nexthop 完全匹配的项，与 findStaleWiderLANRoutes 的严格判据共同
-// 构成「绝不误删用户合法路由」双保险。服务端/SSH/网关 /32 与默认路由均不走此函数。
+// 构成「绝不误删用户合法路由」双保险。服务端 /32 与 LAN 例外走本函数：服务端公网地址
+// 受 findStaleWiderLANRoutes 内 isIPv4PrivateNet 硬闸保护，遇「对象已存在」只做精确核对
+// 或保守跳过，不会被误清理；SSH 对端 /32 与物理网关 /32 已移除不再添加，默认路由仍由
+// addPlanRouteIdempotentWithMetric 单独处理。
 func (p *windowsPlatform) addLANExcludeRouteReconciled(dest net.IPNet, iface, via string,
 	added *[]routeSpec, undo *[]func() error) error {
 	args := buildRouteArgs("add", dest.String(), iface, via)

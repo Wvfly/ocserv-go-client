@@ -268,6 +268,8 @@ func TestWindowsAddRoutesNoGatewayException(t *testing.T) {
 
 // ---------- 9. Restore：逆序 + 幂等 ----------
 func TestWindowsRestoreOrderAndIdempotent(t *testing.T) {
+	// T02：DNS 恢复改为按记账执行，预置 DHCP=true 记账以保持原断言的命令序列。
+	seedDHCPDNSLedger(t, "govpn0")
 	p := &windowsPlatform{
 		devName:    "govpn0",
 		addedAddr:  true,

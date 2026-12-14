@@ -37,6 +37,10 @@ var forbiddenFieldReads = []forbiddenFieldRead{
 		pattern: regexp.MustCompile(
 			`\b(?:r|rule|target|route)\.(?:CIDR|Via|Origin|Deleted|Active)\b`),
 	},
+	{
+		name:    "DNSViewDTO 字段",
+		pattern: regexp.MustCompile(`\bdnsView\.[A-Z][A-Za-z0-9_]*`),
+	},
 }
 
 // requiredSnakeCaseFields 是页面必须读取的关键后端字段（防止页面被误改到完全不取数）。
@@ -68,6 +72,13 @@ var requiredSnakeCaseFields = []string{
 	"r.origin",
 	"r.deleted",
 	"r.active",
+	// DNSViewDTO（GET /api/dns）：字段全 snake_case，前端不得读成 PascalCase。
+	"dnsView.servers",
+	"dnsView.source",
+	"dnsView.custom",
+	"dnsView.server",
+	"dnsView.backup_exists",
+	"dnsView.backup_saved_at",
 }
 
 // readAppHTML 读取go:embed 同源的页面源文件；go test 的工作目录即包目录。
@@ -97,6 +108,37 @@ func TestAppHTMLRequiredSnakeCaseFields(t *testing.T) {
 	for _, field := range requiredSnakeCaseFields {
 		if !strings.Contains(html, field) {
 			t.Errorf("app.html 未读取后端字段 %q（可能遗漏或拼写错误）", field)
+		}
+	}
+}
+
+// readWebSource 读取包内 Go 源文件（go test 工作目录即包目录）。
+func readWebSource(t *testing.T, name string) string {
+	t.Helper()
+	data, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatalf("读取 %s 失败: %v", name, err)
+	}
+	return string(data)
+}
+
+// TestDNSEndpointsContract 守护 DNS 三端点：后端必须注册、前端必须调用，
+// 防止 go:embed 页面与 API 路由单边漂移。
+func TestDNSEndpointsContract(t *testing.T) {
+	api := readWebSource(t, "api.go")
+	html := readAppHTML(t)
+	for _, endpoint := range []string{"/api/dns", "/api/dns/reset"} {
+		if !strings.Contains(api, `"`+endpoint+`"`) {
+			t.Errorf("api.go 未注册端点 %q", endpoint)
+		}
+	}
+	for _, call := range []string{
+		`api("/api/dns")`,
+		`api("/api/dns", {method:"POST"`,
+		`api("/api/dns/reset", {method:"POST"`,
+	} {
+		if !strings.Contains(html, call) {
+			t.Errorf("app.html 未调用 DNS 端点 %q", call)
 		}
 	}
 }

@@ -185,6 +185,8 @@ func TestAddRoutesNeverAddsGatewayException(t *testing.T) {
 // ---------- Restore：末尾关 TUN 顺序 + 收集全部错误但返回首个 ----------
 
 func TestRestoreClosesTUNAndCollectsFirstError(t *testing.T) {
+	// T02：DNS 恢复改为按记账执行，预置 DHCP=true 记账以保持原断言的命令序列。
+	seedDHCPDNSLedger(t, "govpn0")
 	origEnd, origClose := wintunSessionEnd, wintunAdapterClose
 	defer func() { wintunSessionEnd, wintunAdapterClose = origEnd, origClose }()
 

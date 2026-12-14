@@ -47,6 +47,8 @@ var (
 	flagInsecure      bool
 	flagMTU           int
 	flagUserAgent     string
+	// flagDNS 是可重复的自定义 DNS 服务器列表（cobra StringSliceVar）。
+	flagDNS []string
 
 	// v1.8 daemon / Web / 路由策略 flag。
 	flagDaemon    bool
@@ -89,6 +91,8 @@ func init() {
 	f.BoolVar(&flagInsecure, "insecure", false, "跳过服务端证书校验（不推荐）")
 	f.IntVar(&flagMTU, "mtu", config.DefaultMTU, "隧道 MTU")
 	f.StringVar(&flagUserAgent, "useragent", config.DefaultUserAgent, "HTTP User-Agent（伪装 AnyConnect 客户端）")
+	f.StringSliceVar(&flagDNS, "dns", nil,
+		"自定义 DNS 服务器，可重复；覆盖服务端下发值；非法项过滤并告警，全部非法回退服务端 DNS")
 
 	// -D 是 daemon；-d 是全局 debug flag（root.go），大小写区分、可同时给出。
 	f.BoolVarP(&flagDaemon, "daemon", "D", false, "后台守护：父进程启动常驻子进程后立即返回（systemd 下自动忽略）")
@@ -177,6 +181,10 @@ func runConnect(cmd *cobra.Command, args []string) error {
 	cfg.Insecure = flagInsecure
 	cfg.MTU = flagMTU
 	cfg.UserAgent = flagUserAgent
+	// 自定义 DNS：flagDNS 为空时保持 nil（零值语义：使用服务端下发 DNS）。
+	if len(flagDNS) > 0 {
+		cfg.DNS = append([]string(nil), flagDNS...)
+	}
 	cfg.Debug = debugFlag
 	cfg.ConfigFile = configFileFlag
 
@@ -204,6 +212,10 @@ func runConnect(cmd *cobra.Command, args []string) error {
 		return usageError(err)
 	}
 	logger.WithStage(logger.StageCmd).Debugf("连接参数: %s", cfg.Redacted())
+
+	// DNS 启动自愈：仅当持久记账的 PID 明确已退出（Gone）时恢复系统原始 DNS。
+	// 与 session 内的 rp_filter/残留路由自愈并列；失败只告警，绝不阻断本次连接。
+	recoverDNSOnStartup()
 
 	// systemd 环境或显式非 daemon：直接前台连接（T05 会在此接入 Session 的 Web/PolicyManager）。
 	if !daemon.ShouldDaemon(cfg) {

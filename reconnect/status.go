@@ -2,14 +2,28 @@ package reconnect
 
 import (
 	"context"
+	"net"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/govpn/ocserv-go-client/config"
+	"github.com/govpn/ocserv-go-client/diagnostics"
 	"github.com/govpn/ocserv-go-client/model"
 	"github.com/govpn/ocserv-go-client/policy"
 	"github.com/govpn/ocserv-go-client/web"
 )
+
+// DNS 能力用可选接口断言取得，不扩展 SessionLike：既有 fake 只需实现
+// 自己关心的能力，新增 DNS 方法不会破坏 Runner 的零网络单测。
+type dnsViewProvider interface {
+	DNS() model.DNSViewDTO
+}
+
+type dnsController interface {
+	SetDNSNow(ips []net.IP, search []string) model.DNSApplyResultDTO
+	ResetDNSNow() model.DNSApplyResultDTO
+}
 
 // 编译期接口断言：Provider 跨轮稳定持有，同时满足 Web 的只读状态与变更控制器契约。
 var (
@@ -100,6 +114,71 @@ func (p *StatusProvider) Policy() model.PolicyViewDTO {
 		ApplyStatus: string(policy.StatusApplied),
 		LANExcludes: policy.DefaultLANExcludes(),
 	}
+}
+
+// DNS 返回当前 DNS 视图；重连间隙（无当前 Session）返回 system 来源的空列表，
+// 备份状态从 ledger 只读获取，页面可明确区分"当前没有可操作的连接"。
+func (p *StatusProvider) DNS() model.DNSViewDTO {
+	p.mu.RLock()
+	sess := p.sess
+	p.mu.RUnlock()
+	if sess != nil {
+		if provider, ok := sess.(dnsViewProvider); ok {
+			return provider.DNS()
+		}
+	}
+
+	// 重连中/未连接：仅有 ledger 备份信息可读，不推断任何生效 DNS。
+	view := model.DNSViewDTO{
+		Servers: []string{},
+		Source:  model.DNSSourceSystem,
+		Custom:  []string{},
+		Server:  []string{},
+	}
+	if ledger, err := diagnostics.LoadDNSLedger(); err == nil && ledger != nil {
+		view.BackupExists = true
+		view.BackupSavedAt = ledger.SavedAt
+	}
+	return view
+}
+
+// SetDNS 委托当前 Session 即时改 DNS；servers 中非法项在此过滤。
+// 无当前 Session（重连间隙/未连接）时明确拒绝，避免操作与下一轮建链竞态。
+func (p *StatusProvider) SetDNS(_ context.Context, servers []string) model.DNSApplyResultDTO {
+	p.mu.RLock()
+	sess := p.sess
+	p.mu.RUnlock()
+	ctl, ok := sess.(dnsController)
+	if !ok {
+		return model.DNSApplyResultDTO{
+			Status:  "failed",
+			Message: "重连中/未连接，DNS 操作不可用",
+		}
+	}
+	ips := make([]net.IP, 0, len(servers))
+	for _, raw := range servers {
+		ip := net.ParseIP(strings.TrimSpace(raw))
+		if ip == nil || ip.To4() == nil {
+			continue // 非 IPv4 由 Session 层的兜底/告警语义统一处理
+		}
+		ips = append(ips, ip.To4())
+	}
+	return ctl.SetDNSNow(ips, nil)
+}
+
+// ResetDNS 委托当前 Session 主动回退系统 DNS；无当前 Session 时明确拒绝。
+func (p *StatusProvider) ResetDNS(_ context.Context) model.DNSApplyResultDTO {
+	p.mu.RLock()
+	sess := p.sess
+	p.mu.RUnlock()
+	ctl, ok := sess.(dnsController)
+	if !ok {
+		return model.DNSApplyResultDTO{
+			Status:  "failed",
+			Message: "重连中/未连接，DNS 操作不可用",
+		}
+	}
+	return ctl.ResetDNSNow()
 }
 
 // MarkConnected 发布连接成功态：尝试次数归零、清空上次错误与退避倒计时。

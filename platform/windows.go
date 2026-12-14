@@ -30,14 +30,18 @@ type routeSpec struct {
 
 // windowsPlatform 保存本次连接的资源句柄与清理所需状态。
 type windowsPlatform struct {
-	name          string
-	adapter       *wintun.Adapter
-	tun           *wintunTUN
-	adapterGUID   windows.GUID
-	devName       string
-	addedAddr     bool
-	addedRoutes   []routeSpec
-	dnsApplied    bool
+	name        string
+	adapter     *wintun.Adapter
+	tun         *wintunTUN
+	adapterGUID windows.GUID
+	devName     string
+	addedAddr   bool
+	addedRoutes []routeSpec
+	// dnsApplied 仅用于兼容旧 Restore 路径的“是否需要恢复 DNS”判定；
+	// 原始 DNS 的唯一数据源是持久化 ledger。
+	dnsApplied bool
+	// dnsMu 串行化 ApplyDNS / RestoreDNS / DNSState，避免 Web 即时改与重连/断开并发竞态（R7）。
+	dnsMu         sync.Mutex
 	excludedGW    net.IP // 物理默认网关，供 ApplyPlan 的 LAN 例外经原接口转发
 	excludedIface string // 该网关对应的原物理接口索引（同上）
 	restored      bool
@@ -204,35 +208,13 @@ func isDefaultIPv4Route(n net.IPNet) bool {
 	return bits == 32 && ones == 0 && n.IP.To4() != nil && n.IP.To4().Equal(net.IPv4zero)
 }
 
-// SetDNS 主 DNS 用 set ... static primary，其余用 add ... index=N，最后 flushdns。
-// 作用在 TUN 适配器上（per-interface），不改注册表；搜索域无法用 netsh 设置，Warn 忽略。
+// SetDNS 保留在 Platform 接口中（签名不变）；内部统一委托 ApplyDNS。
+// 主 DNS 用 set ... static primary，其余用 add ... index=N，最后 flushdns；
+// 作用在 TUN 适配器上（per-interface），不改注册表；搜索域 Warn 忽略。
+// 新语义：设置前先 netsh show dnsservers 读回并记账原始 DNS（R6），
+// 读回失败且无记账时拒绝改 DNS（R0），具体取舍见 windows_dns.go 注释。
 func (p *windowsPlatform) SetDNS(cfg model.DNSConfig) error {
-	if len(cfg.Servers) == 0 {
-		return nil
-	}
-	if len(cfg.Search) > 0 {
-		logger.WithStage(logger.StageTUN).Warnf("Windows netsh 不支持 DNS 搜索域，已忽略 %d 项", len(cfg.Search))
-	}
-	name := p.devName
-	if e := validateInterfaceName(name); e != nil {
-		return e
-	}
-	groups := buildDNSArgs(name, cfg.Servers)
-	if groups == nil {
-		return fmt.Errorf("%w: 非法 DNS 地址（仅支持 IPv4）", ErrTunnelSetup)
-	}
-	for _, args := range groups {
-		if e := p.runNetsh(p.netshRunnerOrDefault(), args...); e != nil {
-			return e
-		}
-	}
-	p.dnsApplied = true
-	if e := p.flushDNS(); e != nil {
-		// DNS 已设置成功，flushdns 失败仅 Warn，不阻断连接。
-		logger.WithStage(logger.StageTUN).Warnf("刷新 DNS 缓存失败: %v", e)
-	}
-	logger.WithStage(logger.StageTUN).Infof("已为 TUN %s 设置 %d 个 DNS", name, len(cfg.Servers))
-	return nil
+	return p.ApplyDNS(cfg)
 }
 
 // Restore 严格逆序恢复：DNS→flushdns→路由逆序→地址→关闭 TUN。
@@ -249,9 +231,10 @@ func (p *windowsPlatform) Restore() error {
 			}
 		}
 		name := p.devName
+		// DNS 段改走持久化记账的 RestoreDNS（R6）；路由/地址/TUN 顺序保持原样；
+		// 无记账时 RestoreDNS 零命令返回，取代旧版无条件 source=dhcp 的破坏性行为。
 		if p.dnsApplied && validIfaceName.MatchString(name) {
-			keep(p.runNetsh(p.netshRunnerOrDefault(), buildRestoreDNSArgs(name)...))
-			keep(p.flushDNS())
+			keep(p.RestoreDNS())
 		}
 		for i := len(p.addedRoutes) - 1; i >= 0; i-- {
 			rs := p.addedRoutes[i]
@@ -303,5 +286,6 @@ func (p *windowsPlatform) ApplyWarnings() []string {
 // 编译期断言：保留原桩的断言，接口漂移由编译器发现。
 var (
 	_ Platform    = (*windowsPlatform)(nil)
+	_ DNSManager  = (*windowsPlatform)(nil)
 	_ ApplyWarner = (*windowsPlatform)(nil)
 )

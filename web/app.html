@@ -86,6 +86,7 @@
   }
   /* 分区标题锚点：状态=靛紫 / 监控=青 / 路由策略=赭橙 / 路由规则=深青蓝，跨色相错落形成浏览节奏 */
   .sec-status{--section-accent:var(--indigo)}
+  .sec-dns{--section-accent:var(--violet)}
   .sec-monitor{--section-accent:var(--cyan)}
   .sec-strategy{--section-accent:var(--ochre)}
   .sec-rules{--section-accent:var(--deep-blue)}
@@ -338,6 +339,23 @@
     </div>
   </section>
 
+  <!-- DNS 配置：即时生效（连接保持），支持回退服务端 DNS / 系统原始 DNS -->
+  <section class="card sec-dns">
+    <div class="card-head">
+      <h2 class="card-title">DNS 配置 <span class="card-sub">即时生效 · 连接保持</span></h2>
+    </div>
+    <div class="status-grid">
+      <div class="metric"><div class="k">当前生效 DNS</div><div class="v" id="dnsCurrent" style="font-size:12.5px">—</div></div>
+      <div class="metric"><div class="k">生效来源</div><div class="v" id="dnsSource" style="font-size:13px">—</div></div>
+      <div class="metric"><div class="k">原始 DNS 备份</div><div class="v" id="dnsBackup" style="font-size:12.5px">—</div></div>
+    </div>
+    <div class="addrow">
+      <input type="text" id="dnsServersInput" placeholder="自定义 DNS，如 8.8.8.8 1.1.1.1（逗号/空格分隔；留空回退服务端）">
+      <button class="btn primary" id="dnsApplyBtn">应用 DNS</button>
+      <button class="btn" id="dnsResetBtn">恢复系统 DNS</button>
+    </div>
+  </section>
+
   <!-- 实时监控：隧道流量 + 链路延迟 -->
   <section class="card sec-monitor" id="monitorCard">
     <div class="card-head">
@@ -507,6 +525,10 @@
   let authEnabled = false;
   let status = null;                  // model.WebStatus
   let policyView = null;              // model.PolicyViewDTO
+  let dnsState = null;                // model.DNSViewDTO（snake_case）
+  const DNS_SOURCE_LABEL = {
+    server:"服务端下发", custom:"自定义", fallback:"回退服务端", system:"系统原始", unknown:"未知"
+  };
   // 两张 global 卡现在是不同 mode；selectedCard 记住最后一次点击的卡片，
   // 用于说明文字跟随点击卡片，null 时按 policyView.mode 回退。
   let selectedCard = null;
@@ -580,6 +602,9 @@
       const [st, pv] = await Promise.all([api("/api/status"), api("/api/routes")]);
       status = st || status;
       policyView = pv || policyView;
+      // DNS 独立拉取：失败只显示占位，不把连接状态/策略整页打成"未连接"。
+      api("/api/dns").then(v=>{ dnsState = v || null; renderDNS(dnsState); })
+        .catch(()=>{ renderDNS(null); });
       renderStatus();
       renderStrategies();
       renderNote();
@@ -660,6 +685,46 @@
     const applyMap = {applied:"已应用", dirty:"待应用", partial_reconnect:"部分待重连", failed:"应用失败"};
     $("applyStateText").textContent = applyMap[status.apply_status] || (policyView && applyMap[policyView.apply_status]) || "已应用";
     $("applyState").classList.toggle("dirty", status.apply_status === "dirty");
+  }
+
+  // DNS 视图全部按后端 DTO 的 snake_case 读取（PascalCase 会得到 undefined）。
+  // 拉取失败时给占位，不影响连接状态/策略数据的展示。
+  function renderDNS(dnsView){
+    if(!dnsView){
+      $("dnsCurrent").textContent = "—";
+      $("dnsSource").textContent = "—";
+      $("dnsBackup").textContent = "无备份";
+      $("dnsCurrent").title = "";
+      return;
+    }
+    const servers = Array.isArray(dnsView.servers) ? dnsView.servers : [];
+    const custom = Array.isArray(dnsView.custom) ? dnsView.custom : [];
+    const server = Array.isArray(dnsView.server) ? dnsView.server : [];
+    $("dnsCurrent").textContent = servers.length ? servers.join(", ") : "—";
+    $("dnsSource").textContent = DNS_SOURCE_LABEL[dnsView.source] || dnsView.source || "—";
+    $("dnsCurrent").title = "自定义: " + (custom.length ? custom.join(", ") : "未配置") +
+      " · 服务端: " + (server.length ? server.join(", ") : "未下发");
+    $("dnsBackup").textContent = dnsView.backup_exists
+      ? ("已备份" + (dnsView.backup_saved_at ? " · " + dnsView.backup_saved_at : ""))
+      : "无备份";
+  }
+
+  // 输入框支持逗号/空格分隔多个 IPv4；留空表示回退服务端下发 DNS（连接保持）。
+  function applyDNS(){
+    const input = $("dnsServersInput");
+    const parts = (input.value || "").trim().split(/[,\s]+/).filter(s=>s.length>0);
+    if(parts.length > 16){ toast("DNS 服务器最多 16 项", true); return; }
+    api("/api/dns", {method:"POST", body:{servers:parts}})
+      .then(r=>{ toast((r && r.message) || "DNS 已更新"); refreshAll(); })
+      .catch(e=>toast(e.message, true));
+  }
+
+  // 主动恢复系统原始 DNS；连接不中断，下一轮重连会按启动配置重新应用自定义 DNS。
+  function resetDNS(){
+    if(!window.confirm("恢复系统原始 DNS？连接会保持")) return;
+    api("/api/dns/reset", {method:"POST"})
+      .then(r=>{ toast((r && r.message) || "已恢复系统原始 DNS"); refreshAll(); })
+      .catch(e=>toast(e.message, true));
   }
 
   function showDisconnected(){
@@ -1058,6 +1123,9 @@
   $("cidrInput").addEventListener("keydown", e=>{ if(e.key==="Enter") addRoute(); });
   $("lanAddBtn").addEventListener("click", addLANExclude);
   $("lanCidrInput").addEventListener("keydown", e=>{ if(e.key==="Enter") addLANExclude(); });
+  $("dnsApplyBtn").addEventListener("click", applyDNS);
+  $("dnsServersInput").addEventListener("keydown", e=>{ if(e.key==="Enter") applyDNS(); });
+  $("dnsResetBtn").addEventListener("click", resetDNS);
   $("applyBtn").addEventListener("click", apply);
 
   // ---- 初始化：先探测认证，再拉取真实数据；2s 轮询与架构 §3.3 一致 ----

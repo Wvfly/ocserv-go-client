@@ -5,11 +5,13 @@
 package platform
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,9 +26,13 @@ import (
 )
 
 const (
-	resolvConfPath = "/etc/resolv.conf"
-	capNetAdmin    = 12 // CAP_NET_ADMIN 位序号
+	capNetAdmin = 12 // CAP_NET_ADMIN 位序号
 )
+
+// resolvConfPath 是 Linux 系统 DNS 配置文件路径。
+// 做成包级 var 仅为离线单测注入临时路径（避免测试改动真实 /etc/resolv.conf）；
+// 生产路径恒为 /etc/resolv.conf，运行时从不改写该变量，行为与原先 const 完全一致。
+var resolvConfPath = "/etc/resolv.conf"
 
 // linuxPlatform 保存本次连接的资源句柄，供 Restore 逆序恢复。
 type linuxPlatform struct {
@@ -41,9 +47,11 @@ type linuxPlatform struct {
 	// broughtUp 记录本次连接是否由本客户端将 TUN 置为 UP（诊断字段；接口随 tun.Close 销毁）。
 	broughtUp bool
 
-	dnsBackup  []byte
-	dnsSaved   bool
+	// dnsApplied 仅用于兼容旧 Restore 路径的“是否需要恢复 DNS”判定；
+	// 原始 DNS 的唯一数据源是持久化 ledger，不再保留内存备份（避免 two sources of truth）。
 	dnsApplied bool
+	// dnsMu 串行化 ApplyDNS / RestoreDNS / DNSState，避免 Web 即时改与重连/断开并发竞态（R7）。
+	dnsMu sync.Mutex
 
 	// ---- T02 策略路由执行状态（由 route_linux.go 的方法使用）----
 	// routeMu 串行 ApplyPlan / ClearPlan，避免 Web 与断开流程竞态。
@@ -267,17 +275,31 @@ func (p *linuxPlatform) logNetworkState(dev TUNDevice) {
 	}
 }
 
-// SetDNS 备份 /etc/resolv.conf 后写入下发的 DNS；未下发 DNS 时不改动。
+// SetDNS 保留在 Platform 接口中（签名不变）；内部统一委托 ApplyDNS。
 func (p *linuxPlatform) SetDNS(cfg model.DNSConfig) error {
+	return p.ApplyDNS(cfg)
+}
+
+// ApplyDNS 先持久化系统原始 DNS，再原子替换 /etc/resolv.conf 为下发的 DNS。
+//
+// R1 修复：先 Lstat 识别符号链接，写入走同目录 tmp + rename 替换“链接本身”，
+// 不再跟随写穿到 target —— 外部守护进程重写 target 不会再覆盖 VPN DNS。
+// R2 修复：记账走 SaveIfAbsent 首写胜出，多轮重连不覆盖原始值。
+// R0 护栏：首读失败（非 NotExist）或记账失败时直接返回，绝不写生效 DNS。
+func (p *linuxPlatform) ApplyDNS(cfg model.DNSConfig) error {
 	if len(cfg.Servers) == 0 {
 		return nil
 	}
-	backup, err := os.ReadFile(resolvConfPath)
-	if err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("%w: 读取 %s 失败: %v", ErrTunnelSetup, resolvConfPath, err)
+	p.dnsMu.Lock()
+	defer p.dnsMu.Unlock()
+
+	state, err := readLinuxDNSState(resolvConfPath)
+	if err != nil {
+		return fmt.Errorf("%w: 读取原始 DNS %s 失败（拒绝改写）: %v", ErrTunnelSetup, resolvConfPath, err)
 	}
-	p.dnsBackup = backup
-	p.dnsSaved = true
+	if err := saveLinuxDNSLedger(state); err != nil {
+		return err
+	}
 
 	var sb strings.Builder
 	for _, s := range cfg.Search {
@@ -290,12 +312,143 @@ func (p *linuxPlatform) SetDNS(cfg model.DNSConfig) error {
 		sb.WriteString(ip.String())
 		sb.WriteString("\n")
 	}
-	if err := os.WriteFile(resolvConfPath, []byte(sb.String()), 0o644); err != nil {
-		return fmt.Errorf("%w: 写入 %s 失败: %v", ErrTunnelSetup, resolvConfPath, err)
+	if err := atomicWriteLinuxDNS(resolvConfPath, []byte(sb.String())); err != nil {
+		return err
 	}
 	p.dnsApplied = true
-	logger.WithStage(logger.StageTUN).Warnf("已改写 %s，断开时恢复；systemd-resolved 环境可能被外部覆盖", resolvConfPath)
+	logger.WithStage(logger.StageTUN).Warnf("已改写 %s，断开时从记账恢复（符号链接已替换为普通文件，不再受外部守护进程影响）", resolvConfPath)
 	return nil
+}
+
+// readLinuxDNSState 只读 Lstat + ReadFile 返回当前 DNS 快照（DNSState 只读诊断也复用）。
+// 符号链接的 target 内容仅作诊断：读失败（如断链）只 Warn，不阻断连接、也不猜测内容。
+func readLinuxDNSState(path string) (model.DNSState, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return model.DNSState{Existed: false}, nil
+		}
+		return model.DNSState{}, fmt.Errorf("Lstat 失败: %w", err)
+	}
+	state := model.DNSState{Existed: true}
+	if info.Mode()&os.ModeSymlink != 0 {
+		target, err := os.Readlink(path)
+		if err != nil {
+			return model.DNSState{}, fmt.Errorf("Readlink 失败: %w", err)
+		}
+		state.IsLink = true
+		state.LinkTo = target
+		if content, err := os.ReadFile(path); err == nil {
+			state.Content = content
+		} else {
+			logger.WithStage(logger.StageTUN).Warnf("读取符号链接 %s 的 target 内容失败（仅影响诊断）: %v", path, err)
+		}
+		return state, nil
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return model.DNSState{}, fmt.Errorf("ReadFile 失败: %w", err)
+	}
+	state.Content = content
+	return state, nil
+}
+
+// saveLinuxDNSLedger 先记账后改；已记账（ErrDNSLedgerExists）视为成功并跳过备份。
+// OriginalContent 用标准库 base64 直接编码（diagnostics 内编解码函数为包私有）。
+func saveLinuxDNSLedger(state model.DNSState) error {
+	ledger := &diagnostics.DNSLedger{
+		PID:             os.Getpid(),
+		Kind:            "linux_resolvconf",
+		Path:            resolvConfPath,
+		Existed:         state.Existed,
+		IsSymlink:       state.IsLink,
+		LinkTarget:      state.LinkTo,
+		OriginalContent: base64.StdEncoding.EncodeToString(state.Content),
+	}
+	err := diagnostics.SaveDNSLedgerIfAbsent(ledger)
+	if err == nil || errors.Is(err, diagnostics.ErrDNSLedgerExists) {
+		return nil
+	}
+	return fmt.Errorf("%w: 写入原始 DNS 记账失败，拒绝改写 DNS: %v", ErrTunnelSetup, err)
+}
+
+// atomicWriteLinuxDNS 通过同目录临时文件 + rename 原子替换目标：
+// 读者只会看到完整旧文件或完整新文件；rename 覆盖符号链接时替换链接本身。
+func atomicWriteLinuxDNS(path string, data []byte) error {
+	tmp := filepath.Join(filepath.Dir(path), ".resolv.conf.govpn.tmp")
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("%w: 写临时 DNS 文件 %s 失败: %v", ErrTunnelSetup, tmp, err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("%w: 原子替换 %s 失败: %v", ErrTunnelSetup, path, err)
+	}
+	return nil
+}
+
+// RestoreDNS 按持久化记账恢复系统原始 DNS（连接保持，主动回退与断开共用）。
+// 无记账返回 ErrDNSNoBackup 且不写不删任何文件；仅恢复动作全部成功才清 ledger。
+func (p *linuxPlatform) RestoreDNS() error {
+	p.dnsMu.Lock()
+	defer p.dnsMu.Unlock()
+
+	ledger, err := diagnostics.LoadDNSLedger()
+	if err != nil {
+		if errors.Is(err, diagnostics.ErrDNSLedgerNotFound) {
+			return diagnostics.ErrDNSNoBackup
+		}
+		return err
+	}
+	if ledger.Kind != "linux_resolvconf" {
+		return fmt.Errorf("%w: DNS 记账类型 %q 不是 linux_resolvconf", diagnostics.ErrDNSNoBackup, ledger.Kind)
+	}
+	path := ledger.Path
+	if path == "" {
+		path = resolvConfPath
+	}
+
+	var restoreErr error
+	switch {
+	case !ledger.Existed:
+		// 原文件不存在：删掉我们自己创建的普通文件。
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			restoreErr = err
+		}
+	case ledger.IsSymlink:
+		// 重建符号链接，把控制权交还外部守护进程；绝不把 OriginalContent 写回 target
+		// （target 可能已被守护进程合法更新，写回是 R1 的错误做法）。R9：失败保留 ledger。
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			restoreErr = err
+		} else if err := os.Symlink(ledger.LinkTarget, path); err != nil {
+			restoreErr = fmt.Errorf("重建符号链接 %s -> %s 失败: %w", path, ledger.LinkTarget, err)
+		}
+	default:
+		raw, err := base64.StdEncoding.DecodeString(ledger.OriginalContent)
+		if err != nil {
+			restoreErr = fmt.Errorf("记账中的原始 DNS 内容非法 base64: %w", err)
+		} else {
+			restoreErr = atomicWriteLinuxDNS(path, raw)
+		}
+	}
+	if restoreErr != nil {
+		logger.WithStage(logger.StageTUN).Warnf("恢复 %s 失败，保留原始 DNS 记账供自愈: %v", path, restoreErr)
+		return restoreErr
+	}
+	if err := diagnostics.ClearDNSLedger(); err != nil {
+		logger.WithStage(logger.StageTUN).Warnf("恢复成功但清除 DNS 记账失败: %v", err)
+		return err
+	}
+	p.dnsApplied = false
+	logger.WithStage(logger.StageTUN).Infof("%s 已从记账恢复", path)
+	return nil
+}
+
+// DNSState 只读返回当前 DNS 快照，用于只读诊断；不写任何配置、不触碰记账。
+func (p *linuxPlatform) DNSState() (model.DNSState, error) {
+	p.dnsMu.Lock()
+	defer p.dnsMu.Unlock()
+	return readLinuxDNSState(resolvConfPath)
 }
 
 // Restore 逆序恢复：DNS → 路由 → 地址 → 关闭 TUN。
@@ -311,13 +464,13 @@ func (p *linuxPlatform) Restore() error {
 	}
 	ops := p.linkOps()
 
+	// DNS 段改走持久化记账的 RestoreDNS（R1/R5）；路由/地址/TUN/rp_filter 顺序保持原样。
 	if p.dnsApplied {
-		if p.dnsSaved {
-			keep(os.WriteFile(resolvConfPath, p.dnsBackup, 0o644))
+		if err := p.RestoreDNS(); err != nil {
+			keep(err)
 		} else {
-			keep(os.Remove(resolvConfPath))
+			logger.WithStage(logger.StageTUN).Infof("%s 已恢复", resolvConfPath)
 		}
-		logger.WithStage(logger.StageTUN).Infof("%s 已恢复", resolvConfPath)
 	}
 
 	link, linkErr := ops.LinkByName(p.devName)
@@ -355,8 +508,9 @@ func (p *linuxPlatform) ResolvedContext() (PhysicalContext, bool) {
 	return PhysicalContext{TunIP: cloneIP(ctx.TunIP), PhysIP: cloneIP(ctx.PhysIP), PhysGW: cloneIP(ctx.PhysGW)}, true
 }
 
-// 编译期断言：linuxPlatform 满足 Platform 与 TUNDevice 读取接口。
+// 编译期断言：linuxPlatform 满足 Platform 与可选 DNSManager 接口。
 var (
-	_ Platform  = (*linuxPlatform)(nil)
-	_ io.Reader = (*water.Interface)(nil)
+	_ Platform   = (*linuxPlatform)(nil)
+	_ DNSManager = (*linuxPlatform)(nil)
+	_ io.Reader  = (*water.Interface)(nil)
 )

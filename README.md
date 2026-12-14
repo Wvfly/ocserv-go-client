@@ -176,7 +176,8 @@ ocserv-go-client/
 | ⚡ **可选 DTLS**（P1） | `--dtls` 尝试 UDP 高性能通道，5s 内协商失败自动回退 CSTP，连接不中断 |
 | 🧭 **五种路由策略** | 仅隧道 / 自定义 / 全局 / 全局排除局域网（固定版）/ 全局排除自定义（可编辑版），在线热切换 |
 | 🏠 **局域网例外** | Web 页增删 LAN 例外，自动走物理网关 GW，保护内网与 SSH；切换保底路由不误删 |
-| 🖥️ **内置 Web 管理页** | 单文件内嵌（go:embed），零外部资源；状态监控、流量/延迟曲线、策略切换、路由增删 |
+| 🌐 **自定义 DNS + 回退** | Web 页/CLI 即时改生效 DNS（连接不中断）；一键回退服务端 DNS 或系统原始 DNS；非法项过滤、原始值落盘记账，断点重连自动保持 |
+| 🖥️ **内置 Web 管理页** | 单文件内嵌（go:embed），零外部资源；状态监控、流量/延迟曲线、策略切换、路由增删、DNS 即时配置 |
 | 🛡️ **断网自愈** | 诊断快照 + 崩溃残留清理 + `rescue` 一键回滚，绝不误删用户默认路由 |
 | 🔧 **平台抽象** | TUN/路由/DNS 全部经 platform 层；Linux 完整实现（主表方案），Windows 完整实现（wintun） |
 
@@ -313,6 +314,7 @@ sudo ./govpn connect -s ... -u alice --password-stdin \
 | `--ca-file` | 否 | 系统 CA | 自定义服务端 CA（PEM 优先） |
 | `--insecure` | 否 | 关闭 | 跳过服务端证书校验（不推荐） |
 | `--mtu` | 否 | 1406 | 隧道 MTU |
+| `--dns` | 否 | - | 自定义 IPv4 DNS，可重复；覆盖服务端下发值；非法项过滤并告警，全部非法回退服务端 DNS（最多 16 项） |
 | `--useragent` | 否 | Cisco AnyConnect VPN Agent | HTTP User-Agent（伪装 AnyConnect） |
 | `--route-mode` | 否 | tunnel_only | 路由策略，见[下表](#五种模式对比) |
 | `--no-auto-reconnect` | 否 | 关闭 | **关闭**自动重连（默认开启）；给出后完全回退为单次连接、断线即退出 |
@@ -334,7 +336,7 @@ sudo ./govpn connect -s ... -u alice --password-stdin \
 | `--debug, -d` | 关闭 | Debug 级日志（覆盖认证/CSTP/DTLS/转发各阶段） |
 | `--config` | - | 配置文件路径（P2 预留，当前忽略） |
 
-**子命令：** `status`（状态）、`disconnect`（断开）、`rescue --force`（断网急救）、`service install/start/stop/run`（P1 骨架）。
+**子命令：** `status`（状态）、`disconnect`（断开）、`rescue --force`（断网急救）、`dns show|set|reset`（DNS 查看/即时设置/回退）、`service install/start/stop/run`（P1 骨架）。
 
 ---
 
@@ -408,6 +410,25 @@ flowchart TD
 | 新增 | `POST /api/lan-excludes` | body `{"cidr":"192.168.88.0/24"}` |
 | 删除 | `DELETE /api/lan-excludes/{cidr}` | CIDR 需 URL 转义 |
 
+### 自定义 DNS 与回退（连接保持）
+
+连接建立后可在 Web 页「DNS 配置」卡即时改生效 DNS，**不需要重连**：
+输入多个 IPv4（逗号/空格分隔，最多 16 项）后点「应用 DNS」；输入框留空提交表示**回退服务端下发 DNS**；
+点「恢复系统 DNS」则按落盘记账还原连接前的原始 DNS。页面同时展示当前生效值、来源与备份是否存在。
+
+- 非法项（非 IPv4 / IPv6）自动过滤并在返回消息中告警；全部非法时回退服务端 DNS 并标记 `fallback`。
+- 原始 DNS 采用"先记账、后改写、成功恢复才清账"，进程异常残留时启动自愈会按 ledger 还原；自动重连每轮沿用启动配置中的自定义 DNS。
+- CLI 等价命令：`govpn dns show`（离线可读 ledger）、`govpn dns set 8.8.8.8 1.1.1.1`、`govpn dns reset`（后两条需连接进程在，走 `dnsctl` IPC）。
+- 启动时也可直接指定：`govpn connect -s ... -u alice --password-stdin --dns 8.8.8.8 --dns 1.1.1.1`。
+
+**Web 页 DNS 接口**（均走既有 Bearer/Cookie 鉴权，统一 `{code,data,message}` 信封）：
+
+| 操作 | 端点 | 说明 |
+| --- | --- | --- |
+| 查看 | `GET /api/dns` | `servers` / `source` / `custom` / `server` / `backup_exists` / `backup_saved_at` |
+| 即时设置 | `POST /api/dns` | body `{"servers":["8.8.8.8","1.1.1.1"]}`；`[]` = 回退服务端 DNS |
+| 回退系统 DNS | `POST /api/dns/reset` | 连接保持；下一轮重连按 `--dns` 配置重新应用 |
+
 ### 切换语义与保底路由保护
 
 从任一策略切换到另一策略时，系统采用「**先加新策略路由 → 再删旧策略差集**」的语义：
@@ -446,7 +467,7 @@ flowchart LR
 ## 🖥️ 内置 Web 管理页
 
 默认 <http://127.0.0.1:8300/>，页面与连接同进程、单二进制内联（go:embed），无外部资源。
-可查看连接状态 / 流量与延迟曲线、切换五种路由策略、增删路由与局域网例外、即时看到应用状态。
+可查看连接状态 / 流量与延迟曲线、切换五种路由策略、增删路由与局域网例外、即时配置与回退 DNS、即时看到应用状态。
 
 **token 注入优先级**：`GOVPN_WEB_TOKEN`（推荐）> `GVPN_TOKEN`（兼容别名）> `--token-file`（0600 文件）> `--token`（明文，进进程列表，仅排障）。
 
@@ -595,6 +616,7 @@ Windows 的 `-D` 是降级实现（DETACHED 自重启），生产服务化能力
 - **每轮重建**：每轮新建会话、重新认证并重建 CSTP/TUN/路由全链路，不复用会话 cookie；失败原因经脱敏后写入状态文件与日志，绝不含密码 / token / cookie。认证失败等确定性错误不进入重连循环，避免触发账号锁定。
 - **重连期命令可用**：退避间隙状态文件持续存在且 PID 指向活进程，`govpn status` 显示「重连中(第 N/5 次)」及下次重试剩余秒数 / 上次原因；`govpn disconnect` 会终止整轮重连；`Ctrl+C`/`SIGTERM` 在轮内和间隙均随时可中止。
 - **Web 重连态**：内置管理页徽标在重连中显示琥珀色「重连中(第 N/M 次)」并附倒计时与上次原因，失败时显示「重连失败（已放弃）」；页面链路态（`status`）与策略态（`apply_status`）正交展示，互不覆盖。
+- **DNS 跨轮保持**：`--dns` 自定义 DNS 与原始 DNS 记账跨重连保持（首写胜出，避免多轮备份污染）；重连间隙 Web 只读 ledger 展示备份状态，DNS 即时改/回退在间隙明确拒绝，避免与下一轮建链竞态。
 
 ```bash
 # 调整退避初值/封顶与最大次数

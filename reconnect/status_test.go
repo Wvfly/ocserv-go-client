@@ -2,10 +2,13 @@ package reconnect
 
 import (
 	"context"
+	"net"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/govpn/ocserv-go-client/config"
+	"github.com/govpn/ocserv-go-client/diagnostics"
 	"github.com/govpn/ocserv-go-client/model"
 )
 
@@ -137,5 +140,114 @@ func TestStatusProviderWithoutSessionRejectsController(t *testing.T) {
 	res := p.ApplyPolicy(context.Background(), "tunnel_only", false)
 	if res.Status != "failed" {
 		t.Fatalf("无 Session 时应返回失败结果，实际 %+v", res)
+	}
+}
+
+// ---- T03：StatusProvider 的 DNS 三方法（委托 / 重连间隙兜底）----
+
+// dnsCapableSession 在既有 fakeSession 上追加 DNS 能力，验证可选接口断言路径。
+type dnsCapableSession struct {
+	fakeSession
+	view       model.DNSViewDTO
+	setIPs     []net.IP
+	setCalls   int
+	resetCalls int
+	result     model.DNSApplyResultDTO
+}
+
+func (f *dnsCapableSession) DNS() model.DNSViewDTO { return f.view }
+func (f *dnsCapableSession) SetDNSNow(ips []net.IP, _ []string) model.DNSApplyResultDTO {
+	f.setCalls++
+	f.setIPs = append([]net.IP(nil), ips...)
+	return f.result
+}
+func (f *dnsCapableSession) ResetDNSNow() model.DNSApplyResultDTO {
+	f.resetCalls++
+	return f.result
+}
+
+var (
+	_ SessionLike   = (*dnsCapableSession)(nil)
+	_ dnsController = (*dnsCapableSession)(nil)
+)
+
+func TestStatusProviderDNSWithoutSessionFallsBack(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("GOVPN_DNS_LEDGER_PATH", filepath.Join(dir, "dns_ledger.json"))
+	p := NewStatusProvider(testConfig(5))
+
+	view := p.DNS()
+	if view.Source != model.DNSSourceSystem || len(view.Servers) != 0 || len(view.Custom) != 0 || len(view.Server) != 0 {
+		t.Fatalf("无 Session 时应返回 system 空视图: %+v", view)
+	}
+	if view.BackupExists {
+		t.Fatal("无 ledger 时 BackupExists 应为 false")
+	}
+
+	ledger := &diagnostics.DNSLedger{PID: 7777, Kind: "linux_resolvconf", SavedAt: "2026-12-12T01:02:03Z"}
+	if err := diagnostics.SaveDNSLedgerIfAbsent(ledger); err != nil {
+		t.Fatalf("准备 ledger 失败: %v", err)
+	}
+	view = p.DNS()
+	if !view.BackupExists || view.BackupSavedAt != ledger.SavedAt {
+		t.Fatalf("重连间隙应只读 ledger 展示备份状态: %+v", view)
+	}
+
+	for _, res := range []model.DNSApplyResultDTO{
+		p.SetDNS(context.Background(), []string{"8.8.8.8"}),
+		p.ResetDNS(context.Background()),
+	} {
+		if res.Status != "failed" || res.Message != "重连中/未连接，DNS 操作不可用" {
+			t.Fatalf("无 Session 时 DNS 操作应明确拒绝: %+v", res)
+		}
+	}
+}
+
+func TestStatusProviderDNSDelegatesToSession(t *testing.T) {
+	t.Setenv("GOVPN_DNS_LEDGER_PATH", filepath.Join(t.TempDir(), "dns_ledger.json"))
+	p := NewStatusProvider(testConfig(5))
+	sess := &dnsCapableSession{
+		view:   model.DNSViewDTO{Servers: []string{"8.8.8.8"}, Source: model.DNSSourceCustom},
+		result: model.DNSApplyResultDTO{Status: "ok", Message: "done"},
+	}
+	p.SetSession(sess)
+
+	if got := p.DNS(); got.Source != model.DNSSourceCustom || len(got.Servers) != 1 {
+		t.Fatalf("DNS 视图应委派当前 Session: %+v", got)
+	}
+	res := p.SetDNS(context.Background(), []string{"8.8.8.8", "bad-ip", "::1"})
+	if res.Status != "ok" || sess.setCalls != 1 {
+		t.Fatalf("SetDNS 应委派: %+v calls=%d", res, sess.setCalls)
+	}
+	if len(sess.setIPs) != 1 || sess.setIPs[0].String() != "8.8.8.8" {
+		t.Fatalf("非法/非 IPv4 项应被过滤: %v", sess.setIPs)
+	}
+	if res := p.ResetDNS(context.Background()); res.Status != "ok" || sess.resetCalls != 1 {
+		t.Fatalf("ResetDNS 应委派: %+v calls=%d", res, sess.resetCalls)
+	}
+
+	// 归档后无当前 Session，必须回到拒绝路径（重连间隙不能操作 DNS）。
+	p.ArchiveAndClear()
+	if res := p.SetDNS(context.Background(), []string{"8.8.8.8"}); res.Status != "failed" {
+		t.Fatalf("归档后应拒绝 DNS 操作: %+v", res)
+	}
+	if got := p.DNS(); got.Source != model.DNSSourceSystem || len(got.Servers) != 0 {
+		t.Fatalf("归档后 DNS 视图应回到 system 空列表: %+v", got)
+	}
+}
+
+func TestStatusProviderDNSWithSessionLackingDNSCapability(t *testing.T) {
+	t.Setenv("GOVPN_DNS_LEDGER_PATH", filepath.Join(t.TempDir(), "dns_ledger.json"))
+	p := NewStatusProvider(testConfig(5))
+	// fakeSession 不实现 DNS 能力：必须安全降级，不得 panic。
+	p.SetSession(statusTestSession(model.WebStatus{}, model.PolicyViewDTO{}))
+	if res := p.SetDNS(context.Background(), []string{"8.8.8.8"}); res.Status != "failed" {
+		t.Fatalf("无 DNS 能力的 Session 应明确失败: %+v", res)
+	}
+	if res := p.ResetDNS(context.Background()); res.Status != "failed" {
+		t.Fatalf("无 DNS 能力的 Session 回退应明确失败: %+v", res)
+	}
+	if got := p.DNS().Source; got != model.DNSSourceSystem {
+		t.Fatalf("无 DNS 能力应回退 system 视图: %q", got)
 	}
 }

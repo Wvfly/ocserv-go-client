@@ -237,6 +237,9 @@ type sessionStubState struct{}
 
 func (sessionStubState) Snapshot() model.WebStatus   { return model.WebStatus{} }
 func (sessionStubState) Policy() model.PolicyViewDTO { return model.PolicyViewDTO{} }
+func (sessionStubState) DNS() model.DNSViewDTO {
+	return model.DNSViewDTO{Servers: []string{}, Custom: []string{}, Server: []string{}}
+}
 
 type sessionStubController struct{}
 
@@ -254,6 +257,12 @@ func (sessionStubController) AddLANExclude(context.Context, string) model.ApplyR
 }
 func (sessionStubController) DelLANExclude(context.Context, string) model.ApplyResultDTO {
 	return model.ApplyResultDTO{Status: "applied"}
+}
+func (sessionStubController) SetDNS(context.Context, []string) model.DNSApplyResultDTO {
+	return model.DNSApplyResultDTO{Status: "ok", Message: "ok"}
+}
+func (sessionStubController) ResetDNS(context.Context) model.DNSApplyResultDTO {
+	return model.DNSApplyResultDTO{Status: "ok", Message: "ok"}
 }
 
 // TestSessionProviderWithoutConnect 验证连接前 Snapshot/Policy 安全返回零值，Controller 明确失败不 panic。

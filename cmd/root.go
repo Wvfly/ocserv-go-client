@@ -59,6 +59,7 @@ func init() {
 	rootCmd.AddCommand(statusCmd)
 	rootCmd.AddCommand(rescueCmd)
 	rootCmd.AddCommand(serviceCmd)
+	rootCmd.AddCommand(dnsCmd)
 }
 
 // Execute 是程序入口：执行根命令，并按错误类别映射为进程退出码。

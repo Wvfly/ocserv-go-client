@@ -17,23 +17,30 @@ import (
 )
 
 // StateProvider 提供只读状态快照（Session 进程内 atomic.Value）。
+// DNS 视图也走只读快照：Web 不直接读系统 DNS，也不反向依赖 platform/session。
 type StateProvider interface {
 	Snapshot() model.WebStatus
 	Policy() model.PolicyViewDTO
+	DNS() model.DNSViewDTO
 }
 
-// Controller 提供策略与路由的变更入口（T05 的 PolicyManager 实现）。
+// Controller 提供策略、路由与 DNS 的变更入口（Session / reconnect.StatusProvider 实现）。
+// DNS 变更是即时生效语义：连接保持，不需要重连。
 type Controller interface {
 	ApplyPolicy(ctx context.Context, mode string, sshConfirmed bool) model.ApplyResultDTO
 	AddRoute(ctx context.Context, cidr string) model.ApplyResultDTO
 	DelRoute(ctx context.Context, cidr string) model.ApplyResultDTO
 	AddLANExclude(ctx context.Context, cidr string) model.ApplyResultDTO
 	DelLANExclude(ctx context.Context, cidr string) model.ApplyResultDTO
+	SetDNS(ctx context.Context, servers []string) model.DNSApplyResultDTO
+	ResetDNS(ctx context.Context) model.DNSApplyResultDTO
 }
 
 const (
 	contentTypeJSON = "application/json; charset=utf-8"
 	cookieName      = "govpn_token"
+	// maxDNSServers 与 config.Config.DNS 的护栏一致：单次最多 16 个 IPv4 服务器。
+	maxDNSServers = 16
 )
 
 // writeEnvelope 统一 {code,data,message} 响应；code=0 成功，失败用 HTTP 状态码。
@@ -83,6 +90,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/routes/", s.handleDelRoute)
 	mux.HandleFunc("/api/lan-excludes", s.handleLANExcludes)
 	mux.HandleFunc("/api/lan-excludes/", s.handleDelLANExclude)
+	mux.HandleFunc("/api/dns", s.handleDNS)
+	mux.HandleFunc("/api/dns/reset", s.handleDNSReset)
 	mux.HandleFunc("/api/policy", s.handleApplyPolicy)
 	mux.HandleFunc("/api/apply", s.handleApply)
 	return mux
@@ -176,6 +185,94 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeEnvelope(w, http.StatusOK, s.state.Snapshot(), "ok")
+}
+
+// dnsSetRequest 是 POST /api/dns 的请求体；json tag 与前端发送字段保持一致。
+type dnsSetRequest struct {
+	Servers []string `json:"servers"`
+}
+
+// decodeDNSSetRequest 严格解析 DNS 请求体：未知字段与多余 JSON 值一律拒绝。
+// 与现有 decodeJSON 的"未知字段容忍"不同，DNS 是高频即时变更入口，
+// 多写的键（如 serverz）必须显式报错，避免被静默忽略后误当作空列表回退。
+// 注意：encoding/json 对已知键按大小写不敏感匹配，"Servers" 仍会命中 servers。
+func decodeDNSSetRequest(r *http.Request) (dnsSetRequest, error) {
+	var req dnsSetRequest
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		return req, fmt.Errorf("请求体 JSON 非法: %w", err)
+	}
+	if dec.More() {
+		return req, fmt.Errorf("请求体只能包含一个 JSON 对象")
+	}
+	return req, nil
+}
+
+// normalizeDNSServers 只保留合法 IPv4 并统计被丢弃的项。
+// 服务端 Controller 侧仍会用 DNSEffective 再过滤一次，这里是请求体基本护栏，
+// 避免明显非 IP 的字符串一路传到平台层。
+func normalizeDNSServers(raw []string) (valid []string, invalid int) {
+	valid = make([]string, 0, len(raw))
+	for _, item := range raw {
+		ip := net.ParseIP(strings.TrimSpace(item))
+		if ip == nil || ip.To4() == nil {
+			invalid++
+			continue
+		}
+		valid = append(valid, ip.String())
+	}
+	return valid, invalid
+}
+
+// handleDNS 分发 GET /api/dns（当前视图）与 POST /api/dns（即时设置）。
+func (s *Server) handleDNS(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeEnvelope(w, http.StatusOK, s.state.DNS(), "ok")
+	case http.MethodPost:
+		s.handleSetDNS(w, r)
+	default:
+		w.Header().Set("Allow", "GET, POST")
+		fail(w, http.StatusMethodNotAllowed, "仅支持 GET/POST 方法")
+	}
+}
+
+// handleSetDNS 即时设置 DNS：空数组表示回退服务端下发 DNS（连接保持）。
+// 非法 IPv4 被过滤并在 message 中告警；全部非法时把结果标为 fallback。
+func (s *Server) handleSetDNS(w http.ResponseWriter, r *http.Request) {
+	req, err := decodeDNSSetRequest(r)
+	if err != nil {
+		fail(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(req.Servers) > maxDNSServers {
+		fail(w, http.StatusBadRequest, fmt.Sprintf("DNS 服务器最多 %d 项", maxDNSServers))
+		return
+	}
+
+	valid, invalid := normalizeDNSServers(req.Servers)
+	result := s.controller.SetDNS(r.Context(), valid)
+	if invalid > 0 {
+		warning := fmt.Sprintf("已忽略 %d 项非法 IPv4 DNS", invalid)
+		if len(valid) == 0 && result.Status != "failed" {
+			// 用户传了内容但全部非法：按设计回退服务端 DNS，并显式标注 fallback。
+			result.Status = "fallback"
+			warning = "DNS 项全部非法，已回退服务端 DNS"
+		}
+		result.Message = warning + "；" + result.Message
+	}
+	// 与既有 handleLANExcludes 一致：Controller 结果（含 failed）走 HTTP 200 + envelope message。
+	writeEnvelope(w, http.StatusOK, result, result.Message)
+}
+
+// handleDNSReset 主动回退系统原始 DNS（连接保持，下一轮重连会按配置重新应用）。
+func (s *Server) handleDNSReset(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	result := s.controller.ResetDNS(r.Context())
+	writeEnvelope(w, http.StatusOK, result, result.Message)
 }
 
 // handleGetRoutes 返回当前策略与规则视图。

@@ -16,6 +16,17 @@ type DNSConfig struct {
 	Search  []string
 }
 
+// DNSState 是一次 DNS 读取/备份的不可变快照，跨平台内部使用（无 json tag）。
+// Linux 关注 Existed/IsLink/LinkTo/Content；Windows 关注 DHCP/Servers。
+type DNSState struct {
+	Existed bool
+	IsLink  bool     // Linux 符号链接
+	LinkTo  string   // Linux 符号链接原目标
+	Content []byte   // Linux 原始内容
+	DHCP    bool     // Windows 是否 DHCP 自动获取
+	Servers []string // Windows 静态 DNS 地址列表
+}
+
 // TunnelInfo 表示网关为客户端分配的隧道参数。
 type TunnelInfo struct {
 	Address net.IP
@@ -48,6 +59,15 @@ const (
 	LinkStatusConnected    = "connected"
 	LinkStatusReconnecting = "reconnecting"
 	LinkStatusFailed       = "failed"
+)
+
+// DNS 生效来源常量，供 DNSViewDTO.Source 与 session 内部状态共用（全 snake_case 值）。
+// 另保留 "unknown" 字面量表示无源可用（服务端与自定义均为空），不作为导出常量。
+const (
+	DNSSourceServer   = "server"
+	DNSSourceCustom   = "custom"
+	DNSSourceFallback = "fallback"
+	DNSSourceSystem   = "system"
 )
 
 // WebStatus 是 GET /api/status 的状态快照 DTO。
@@ -87,6 +107,22 @@ type ApplyResultDTO struct {
 	Status        string `json:"status"`
 	Message       string `json:"message"`
 	NeedReconnect bool   `json:"need_reconnect"`
+}
+
+// DNSViewDTO 是 GET /api/dns 响应 DTO（字段全 snake_case）。
+type DNSViewDTO struct {
+	Servers       []string `json:"servers"`                   // 当前生效 DNS
+	Source        string   `json:"source"`                    // "server"|"custom"|"fallback"|"system"|"unknown"
+	Custom        []string `json:"custom"`                    // 用户配置的自定义 DNS
+	Server        []string `json:"server"`                    // 服务端下发的 DNS（回退源）
+	BackupExists  bool     `json:"backup_exists"`             // 原始 DNS 记账是否存在
+	BackupSavedAt string   `json:"backup_saved_at,omitempty"` // 记账保存时间（RFC3339Nano）
+}
+
+// DNSApplyResultDTO 是 POST /api/dns 与 /api/dns/reset 的结果。
+type DNSApplyResultDTO struct {
+	Status  string `json:"status"` // "ok" | "fallback" | "failed"
+	Message string `json:"message"`
 }
 
 // PolicyViewDTO 是 GET /api/routes 的响应 DTO：当前策略模式 + 应用状态 + 规则表。

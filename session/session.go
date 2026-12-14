@@ -5,6 +5,7 @@ package session
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -24,6 +25,7 @@ import (
 	"github.com/govpn/ocserv-go-client/daemon"
 	"github.com/govpn/ocserv-go-client/diagnostics"
 	"github.com/govpn/ocserv-go-client/disconnectsignal"
+	"github.com/govpn/ocserv-go-client/dnsctl"
 	"github.com/govpn/ocserv-go-client/dtls"
 	"github.com/govpn/ocserv-go-client/logger"
 	"github.com/govpn/ocserv-go-client/model"
@@ -83,6 +85,19 @@ type Session struct {
 	activeCIDRsMu    sync.RWMutex
 	activeCIDRs      map[string]bool
 	activeCIDRsKnown bool // 是否至少成功查询过一次；false 时降级为乐观展示
+
+	// ---- DNS 自定义配置与回退（只追加，不改既有连接字段与清理顺序）----
+	// dnsMu 保护下面所有 DNS 展示字段与 dnsctlStop：即时改 DNS 与快照/页面读取并发安全。
+	dnsMu sync.RWMutex
+	// dnsSource 是当前生效 DNS 来源（model.DNSSource* 或 "unknown"）。
+	dnsSource string
+	// dnsServers 是当前生效服务器缓存，避免 DNS() 每次反推平台状态。
+	dnsServers []net.IP
+	// dnsServerServers / dnsServerSearch 是本轮服务端下发值（回退源）。
+	dnsServerServers []net.IP
+	dnsServerSearch  []string
+	// dnsctlStop 是本轮 DNS IPC 的停止函数；nil 表示未启动。
+	dnsctlStop func()
 }
 
 // 编译期断言：Session 满足 Web 的依赖倒置接口（Web 不反向依赖 Session）。
@@ -254,6 +269,267 @@ func (s *Session) policyView() model.PolicyViewDTO {
 
 // Policy 返回当前策略视图（Web handler 只读）。
 func (s *Session) Policy() model.PolicyViewDTO { return s.policyView() }
+
+// ---- DNS：连接期注入、即时设置、主动回退与只读视图 ----
+
+// startDNSListener 可注入，便于单测用 fake 替代真实 IPC。
+// 生产实现为 dnsctl.Serve（Unix socket / Windows 命名管道），本包不出现平台分支。
+var startDNSListener = dnsctl.Serve
+
+// ipsToStrings 把 IP 列表转成非 nil 的字符串切片（DTO 字段不使用 omitempty，
+// 返回 nil 会让前端收到 null 而不是空数组）。
+func ipsToStrings(ips []net.IP) []string {
+	out := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		if ip == nil {
+			continue
+		}
+		out = append(out, ip.String())
+	}
+	return out
+}
+
+// hasValidIPv4 判断字符串列表中是否至少有一项合法 IPv4，用于区分 custom/fallback。
+func hasValidIPv4(raw []string) bool {
+	for _, item := range raw {
+		// 与 DNSEffective 保持一致：先 TrimSpace 再判定 IPv4。
+		ip := net.ParseIP(strings.TrimSpace(item))
+		if ip != nil && ip.To4() != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// dnsSourceFromConfig 按设计 §8 判定来源：配置有合法项=custom；配置非空但全非法
+// =fallback；配置为空且服务端有值=server；两侧都无值=unknown（保留历史字面量）。
+func dnsSourceFromConfig(cfg *config.Config, effective []net.IP) string {
+	if cfg == nil || len(cfg.DNS) == 0 {
+		if len(effective) > 0 {
+			return model.DNSSourceServer
+		}
+		return "unknown"
+	}
+	if hasValidIPv4(cfg.DNS) {
+		return model.DNSSourceCustom
+	}
+	return model.DNSSourceFallback
+}
+
+// setDNSState 在 dnsMu 保护下整体替换"来源 + 当前生效值"，避免读者看到半更新状态。
+func (s *Session) setDNSState(source string, servers []net.IP) {
+	s.dnsMu.Lock()
+	s.dnsSource = source
+	s.dnsServers = append([]net.IP(nil), servers...)
+	s.dnsMu.Unlock()
+}
+
+// connectDNS 是 Connect 第 6 步中 SetDNS 的唯一决策入口：
+// 先按 cfg.DNSEffective 算出有效值（自定义覆盖/非法回退/空配置用服务端值），
+// 记录服务端下发值与来源，再把有效值交给平台层 SetDNS（平台内部先记账后改）。
+func (s *Session) connectDNS(server model.DNSConfig) error {
+	serverIPs := append([]net.IP(nil), server.Servers...)
+	serverSearch := append([]string(nil), server.Search...)
+
+	effective, search, warnings := s.cfg.DNSEffective(serverIPs, serverSearch)
+	for _, warning := range warnings {
+		logger.WithStage(logger.StageSession).Warnf("DNS 配置告警: %s", warning)
+	}
+	source := dnsSourceFromConfig(s.cfg, effective)
+
+	s.dnsMu.Lock()
+	s.dnsServerServers = serverIPs
+	s.dnsServerSearch = serverSearch
+	s.dnsSource = source
+	s.dnsServers = append([]net.IP(nil), effective...)
+	s.dnsMu.Unlock()
+
+	if err := s.pf.SetDNS(model.DNSConfig{Servers: effective, Search: search}); err != nil {
+		// 止血：DNS 是辅助能力，配置失败绝不能阻断/回滚 VPN 主连接，更不能让
+		// 托管重连循环把成功建立的 CSTP 隧道判定为异常断线并反复重建。
+		// 上面的 DNSEffective 决策链与来源/快照已完整记录，这里只降级为告警。
+		logger.WithStage(logger.StageSession).Warnf("配置 DNS 失败（不影响 VPN 连接，可继续手动 dns set）: %v", err)
+	}
+	return nil
+}
+
+// SetDNSNow 在不重连的前提下即时改生效 DNS（Web / dnsctl 共用入口）。
+// 传入列表视为"临时自定义覆盖"：空列表回退本轮服务端下发值；非法项被过滤并告警；
+// 全部非法时按 fallback 处理。不修改 cfg.DNS，也不触碰 TUN/路由。
+func (s *Session) SetDNSNow(ips []net.IP, search []string) model.DNSApplyResultDTO {
+	manager, ok := platform.AsDNSManager(s.pf)
+	if !ok || manager == nil {
+		return model.DNSApplyResultDTO{Status: "failed", Message: "当前平台不支持 DNS 即时设置"}
+	}
+
+	raw := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		if ip == nil {
+			raw = append(raw, "")
+			continue
+		}
+		raw = append(raw, ip.String())
+	}
+
+	s.dnsMu.RLock()
+	serverIPs := append([]net.IP(nil), s.dnsServerServers...)
+	serverSearch := append([]string(nil), s.dnsServerSearch...)
+	s.dnsMu.RUnlock()
+
+	// 复用 DNSEffective 的 IPv4 过滤与 16 项护栏，保证连接期与即时改决策一致。
+	effective, effectiveSearch, warnings := (&config.Config{DNS: raw}).DNSEffective(serverIPs, serverSearch)
+	for _, warning := range warnings {
+		logger.WithStage(logger.StageSession).Warnf("DNS 即时设置告警: %s", warning)
+	}
+
+	status, message, source := "ok", "DNS 已更新", model.DNSSourceCustom
+	switch {
+	case len(raw) == 0:
+		source, message = model.DNSSourceServer, "已回退服务端下发 DNS"
+		if len(effective) == 0 {
+			source = "unknown"
+			message = "无可用 DNS 服务器，未改动 DNS"
+		}
+	case !hasValidIPv4(raw):
+		status, source = "fallback", model.DNSSourceFallback
+		message = "自定义 DNS 全部非法，已回退服务端下发 DNS"
+	case len(effective) == 0:
+		source, message = "unknown", "无可用 DNS 服务器，未改动 DNS"
+	}
+	if len(effectiveSearch) > 0 {
+		search = effectiveSearch
+	}
+
+	if err := manager.ApplyDNS(model.DNSConfig{Servers: effective, Search: search}); err != nil {
+		return model.DNSApplyResultDTO{Status: "failed", Message: fmt.Sprintf("设置 DNS 失败: %v", err)}
+	}
+	s.setDNSState(source, effective)
+	s.publishSnapshot(true)
+	return model.DNSApplyResultDTO{Status: status, Message: message}
+}
+
+// ResetDNSNow 主动回退到系统原始 DNS（CLI/Web 同源），连接保持不变。
+// 无记账不是错误：明确提示"无原始备份，未改动 DNS"，绝不猜测原值。
+func (s *Session) ResetDNSNow() model.DNSApplyResultDTO {
+	manager, ok := platform.AsDNSManager(s.pf)
+	if !ok || manager == nil {
+		return model.DNSApplyResultDTO{Status: "failed", Message: "当前平台不支持 DNS 回退"}
+	}
+	if err := manager.RestoreDNS(); err != nil {
+		if errors.Is(err, diagnostics.ErrDNSNoBackup) {
+			return model.DNSApplyResultDTO{Status: "ok", Message: "无原始备份，未改动 DNS"}
+		}
+		return model.DNSApplyResultDTO{Status: "failed", Message: fmt.Sprintf("恢复系统 DNS 失败: %v", err)}
+	}
+	s.setDNSState(model.DNSSourceSystem, nil)
+	s.publishSnapshot(true)
+	return model.DNSApplyResultDTO{Status: "ok", Message: "已恢复系统原始 DNS（连接保持）"}
+}
+
+// DNS 返回 Web/CLI 只读的 DNS 视图：生效值、来源、自定义/服务端值与备份状态。
+// 备份信息只读 ledger，不修改任何 DNS 配置；连接间隙由 reconnect.StatusProvider 兜底。
+func (s *Session) DNS() model.DNSViewDTO {
+	view := model.DNSViewDTO{Servers: []string{}, Custom: []string{}, Server: []string{}, Source: "unknown"}
+	if s == nil {
+		return view
+	}
+
+	s.dnsMu.RLock()
+	view.Source = s.dnsSource
+	view.Servers = ipsToStrings(s.dnsServers)
+	view.Server = ipsToStrings(s.dnsServerServers)
+	if s.cfg != nil {
+		view.Custom = append(view.Custom, s.cfg.DNS...)
+	}
+	s.dnsMu.RUnlock()
+	if view.Source == "" {
+		view.Source = "unknown"
+	}
+
+	if ledger, err := diagnostics.LoadDNSLedger(); err == nil && ledger != nil {
+		view.BackupExists = true
+		view.BackupSavedAt = ledger.SavedAt
+	}
+	return view
+}
+
+// SetDNS 实现 web.Controller 的字符串入口：把 REST 传来的 IPv4 文本解析为 net.IP，
+// 再委派给 SetDNSNow。非法项在此过滤（与 reconnect.StatusProvider 同口径），
+// 空列表保留"回退服务端下发 DNS"语义，不视为错误。
+func (s *Session) SetDNS(_ context.Context, servers []string) model.DNSApplyResultDTO {
+	ips := make([]net.IP, 0, len(servers))
+	for _, raw := range servers {
+		ip := net.ParseIP(strings.TrimSpace(raw))
+		if ip == nil || ip.To4() == nil {
+			logger.WithStage(logger.StageSession).Warnf("忽略非法 IPv4 DNS 项 %q", raw)
+			continue
+		}
+		ips = append(ips, ip.To4())
+	}
+	return s.SetDNSNow(ips, nil)
+}
+
+// ResetDNS 实现 web.Controller 的回退入口，语义等同 CLI `govpn dns reset`。
+func (s *Session) ResetDNS(_ context.Context) model.DNSApplyResultDTO {
+	return s.ResetDNSNow()
+}
+
+// onDNSCommand 把 dnsctl 命令映射到 Session 的 DNS 控制入口。
+// show 通过 Message 返回 JSON 视图（CLI 通常离线读 ledger；此分支仅作便利补充）。
+func (s *Session) onDNSCommand(cmd dnsctl.Command) dnsctl.Reply {
+	switch cmd.Op {
+	case dnsctl.OpSet:
+		ips := make([]net.IP, 0, len(cmd.Servers))
+		for _, raw := range cmd.Servers {
+			ip := net.ParseIP(strings.TrimSpace(raw))
+			if ip == nil || ip.To4() == nil {
+				logger.WithStage(logger.StageSession).Warnf("忽略非法 IPv4 DNS 项 %q", raw)
+				continue
+			}
+			ips = append(ips, ip.To4())
+		}
+		res := s.SetDNSNow(ips, nil)
+		return dnsctl.Reply{Status: res.Status, Message: res.Message}
+	case dnsctl.OpReset:
+		res := s.ResetDNSNow()
+		return dnsctl.Reply{Status: res.Status, Message: res.Message}
+	case dnsctl.OpShow:
+		data, err := json.Marshal(s.DNS())
+		if err != nil {
+			return dnsctl.Reply{Status: "failed", Message: fmt.Sprintf("读取 DNS 视图失败: %v", err)}
+		}
+		return dnsctl.Reply{Status: "ok", Message: string(data)}
+	default:
+		return dnsctl.Reply{Status: "failed", Message: "未知的 DNS 控制命令"}
+	}
+}
+
+// startDNSControl 启动本轮 DNS IPC 监听（早于 state 写入，与 disconnect 监听同纪律）。
+// 托管模式下每轮 Session 启停自己的通道，Web 由 Runner 跨轮常驻持有，互不干扰。
+func (s *Session) startDNSControl() error {
+	stop, err := startDNSListener(os.Getpid(), s.onDNSCommand)
+	if err != nil {
+		return fmt.Errorf("session: 启动 DNS 控制通道失败: %w", err)
+	}
+	if stop == nil {
+		stop = func() {} // 防御性兜底：注入实现若返回 nil，stop 不应 panic
+	}
+	s.dnsMu.Lock()
+	s.dnsctlStop = stop
+	s.dnsMu.Unlock()
+	return nil
+}
+
+// stopDNSControl 幂等停止 DNS IPC：defer 与 Close 都可能调用，取走后置 nil。
+func (s *Session) stopDNSControl() {
+	s.dnsMu.Lock()
+	stop := s.dnsctlStop
+	s.dnsctlStop = nil
+	s.dnsMu.Unlock()
+	if stop != nil {
+		stop()
+	}
+}
 
 // ---- web.Controller 实现：委派 PolicyManager，状态机统一在那里维护 ----
 
@@ -527,6 +803,13 @@ func (s *Session) Connect(ctx context.Context) error {
 	}
 	defer stopDisc()
 
+	// ★DNS 控制通道（Unix socket / Windows 命名管道）：与断开监听同纪律，
+	// 尽早启动且早于 state 写入；任何失败都经 defer Close 清理，不留半开通道。
+	if err := s.startDNSControl(); err != nil {
+		return err
+	}
+	defer s.stopDNSControl()
+
 	// 1) 权限预检。
 	s.pf = platform.New()
 	if err := s.pf.CheckPrivilege(); err != nil {
@@ -624,8 +907,10 @@ func (s *Session) Connect(ctx context.Context) error {
 	if err := s.pf.AddRoutes(s.tun, tc.Routes); err != nil {
 		return fmt.Errorf("session: 配置路由失败: %w", err)
 	}
-	if err := s.pf.SetDNS(tc.DNS); err != nil {
-		return fmt.Errorf("session: 配置 DNS 失败: %w", err)
+	// DNS 决策：cfg.DNS 覆盖服务端下发值；非法项过滤/全非法回退均由 connectDNS 统一处理。
+	// 第 1-6 步的其余连接顺序保持不变。
+	if err := s.connectDNS(tc.DNS); err != nil {
+		return err
 	}
 	logger.WithStage(logger.StageSession).Infof("TUN %s 已就绪，开始数据转发", s.tun.Name())
 
@@ -745,6 +1030,8 @@ func (s *Session) Close() error {
 			s.cancel()
 		}
 		s.stopSignals()
+		// DNS IPC 每轮 Session 独立启停；defer 已调用一次，这里兜底保证 Close 后无残留。
+		s.stopDNSControl()
 
 		// 托管模式保留 state 文件：Runner 会在断线后立即改写 reconnecting 状态，
 		// 重连间隙 status/disconnect/rescue 依赖 PID 持续可查。

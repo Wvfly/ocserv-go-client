@@ -66,6 +66,12 @@ func (f *fakeSession) DelLANExclude(context.Context, string) model.ApplyResultDT
 	f.routeCalls++
 	return model.ApplyResultDTO{Status: string(policy.StatusApplied), Message: "ok"}
 }
+func (f *fakeSession) SetDNS(context.Context, []string) model.DNSApplyResultDTO {
+	return model.DNSApplyResultDTO{Status: "ok", Message: "ok"}
+}
+func (f *fakeSession) ResetDNS(context.Context) model.DNSApplyResultDTO {
+	return model.DNSApplyResultDTO{Status: "ok", Message: "ok"}
+}
 
 var (
 	_ SessionLike    = (*fakeSession)(nil)

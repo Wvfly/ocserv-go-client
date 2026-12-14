@@ -44,6 +44,9 @@ const (
 	DefaultReconnectMaxAttempts    = 5
 	// MaxReconnectAttempts 是 --reconnect-max-attempts 允许的上限，防止重连风暴。
 	MaxReconnectAttempts = 100
+
+	// MaxDNSServers 是自定义 DNS 服务器数量上限（配置护栏 + 生效值截断共用）。
+	MaxDNSServers = 16
 )
 
 // 路由策略字符串常量。config 层不 import policy（保持底座依赖方向单向），
@@ -97,6 +100,11 @@ type Config struct {
 	// 数值字段由 ReconnectCfg() 回退到默认值；Enabled 的零值 false 表示显式关闭，
 	// 需要开启时由 Default() 或 CLI 填充 DefaultReconnectEnabled。
 	Reconnect ReconnectConfig
+
+	// DNS 是用户自定义 DNS 服务器（IPv4 字符串）。非空且合法时全局覆盖服务端下发值；
+	// 留空用服务端下发值；非法项被过滤，全部非法时回退服务端下发值（裁决①②）。
+	// 非敏感信息，允许进入 Redacted / daemon JSON；零值 nil 完全兼容旧配置。
+	DNS []string `json:"dns,omitempty"`
 }
 
 // ReconnectConfig 是自动重连的运行参数；字段全部为非敏感值，允许进入日志与 state。
@@ -163,6 +171,48 @@ func (c *Config) ReconnectCfg() ReconnectConfig {
 		rc.MaxAttempts = DefaultReconnectMaxAttempts
 	}
 	return rc
+}
+
+// DNSEffective 返回应写入系统的 DNS。决策优先级：
+//
+//	自定义合法项 > 服务端下发值；自定义非法项被过滤并汇总 warning。
+//
+// 返回的 ips 为 nil/空表示"不改动 DNS"（沿用 platform.SetDNS 的 len==0 早退语义）。
+// config 包不 import model（底座单向依赖）：这里收基础类型，由 session 层组装为 model.DNSConfig。
+// search 一律沿用服务端下发的 serverSearch（自定义 DNS 只覆盖 servers，不涉及搜索域）。
+// 零值/空 DNS 是"未配置"的正常路径（设计 §8：source=server），直接回退服务端值且
+// 不产生 warning，避免不配 DNS 的用户每次连接都收到噪音告警。
+// 只有"部分项非法""全部非法回退""超 16 项截断"三类情况才产生 warning。
+func (c *Config) DNSEffective(serverIPs []net.IP, serverSearch []string) (ips []net.IP, search []string, warnings []string) {
+	warnings = make([]string, 0)
+	if c == nil || len(c.DNS) == 0 {
+		return serverIPs, serverSearch, warnings
+	}
+
+	valid := make([]net.IP, 0, len(c.DNS))
+	truncated := false
+	for _, raw := range c.DNS {
+		if len(valid) >= MaxDNSServers {
+			truncated = true
+			break
+		}
+		candidate := strings.TrimSpace(raw)
+		parsed := net.ParseIP(candidate)
+		// 只接受 IPv4：Windows netsh ipv4 与 Linux 双平台对称（Q2 裁决）。
+		if parsed == nil || parsed.To4() == nil {
+			warnings = append(warnings, fmt.Sprintf("忽略非法 IPv4 DNS 项 %q", raw))
+			continue
+		}
+		valid = append(valid, parsed.To4())
+	}
+	if truncated {
+		warnings = append(warnings, fmt.Sprintf("自定义 DNS 超过 %d 项上限，多余项已截断", MaxDNSServers))
+	}
+	if len(valid) == 0 {
+		warnings = append(warnings, "自定义 DNS 全部非法，回退服务端下发 DNS")
+		return serverIPs, serverSearch, warnings
+	}
+	return valid, serverSearch, warnings
 }
 
 // EffectiveUserAgent 返回实际应写入 HTTP 请求的 User-Agent。
@@ -277,6 +327,11 @@ func (c *Config) Validate() error {
 	if rc.MaxAttempts < 1 || rc.MaxAttempts > MaxReconnectAttempts {
 		return fmt.Errorf("参数校验: --reconnect-max-attempts 必须在 1..%d 之间，当前为 %d", MaxReconnectAttempts, rc.MaxAttempts)
 	}
+
+	// ---- DNS 数量护栏（裁决①：非法 IP 交由 DNSEffective 过滤回退，不在 Validate 报错）----
+	if len(c.DNS) > MaxDNSServers {
+		return fmt.Errorf("参数校验: 自定义 DNS 最多 %d 项，当前为 %d", MaxDNSServers, len(c.DNS))
+	}
 	return nil
 }
 
@@ -344,10 +399,12 @@ func (c *Config) Redacted() string {
 	}
 	wc := c.WebCfg()
 	rc := c.ReconnectCfg()
-	return fmt.Sprintf("server=%s auth=%s username=%s password=%s cert=%s key=%s fingerprint=%s dtls=%t insecure=%t ca=%s mtu=%d ua=%s daemon=%t web=%t listen=%s port=%d route_mode=%s token=%s token_file=%s log_file=%s reconnect_enabled=%t reconnect_initial_backoff=%d reconnect_max_backoff=%d reconnect_max_attempts=%d",
+	// DNS 为 IP 地址，非敏感信息，允许进入脱敏摘要（密码/token 仍只输出占位符）。
+	dnsList := "[" + strings.Join(c.DNS, ",") + "]"
+	return fmt.Sprintf("server=%s auth=%s username=%s password=%s cert=%s key=%s fingerprint=%s dtls=%t insecure=%t ca=%s mtu=%d ua=%s daemon=%t web=%t listen=%s port=%d route_mode=%s token=%s token_file=%s log_file=%s reconnect_enabled=%t reconnect_initial_backoff=%d reconnect_max_backoff=%d reconnect_max_attempts=%d dns=%s",
 		c.ServerAddr(), c.Auth, c.Username, pwd, c.CertFile, c.KeyFile, c.Fingerprint, c.DTLS, c.Insecure, c.CAFile, c.MTU, c.EffectiveUserAgent(),
 		c.Daemon, c.Web, wc.Listen, wc.Port, wc.RouteMode, token, c.TokenFile, c.LogFile,
-		rc.Enabled, rc.InitialBackoff, rc.MaxBackoff, rc.MaxAttempts)
+		rc.Enabled, rc.InitialBackoff, rc.MaxBackoff, rc.MaxAttempts, dnsList)
 }
 
 // RedactedClone 返回配置的深拷贝（值语义），其中 Password 与 Token 已清空，

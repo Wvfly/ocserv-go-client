@@ -19,10 +19,12 @@ import (
 type fakeState struct {
 	status model.WebStatus
 	policy model.PolicyViewDTO
+	dns    model.DNSViewDTO
 }
 
 func (f *fakeState) Snapshot() model.WebStatus   { return f.status }
 func (f *fakeState) Policy() model.PolicyViewDTO { return f.policy }
+func (f *fakeState) DNS() model.DNSViewDTO       { return f.dns }
 
 type applyCall struct {
 	mode      string
@@ -36,6 +38,9 @@ type fakeController struct {
 	lanAdded   []string
 	lanDeleted []string
 	result     model.ApplyResultDTO
+	dnsSets    [][]string
+	dnsResets  int
+	dnsResult  model.DNSApplyResultDTO
 }
 
 func (f *fakeController) ApplyPolicy(ctx context.Context, mode string, sshConfirmed bool) model.ApplyResultDTO {
@@ -66,6 +71,22 @@ func (f *fakeController) DelLANExclude(ctx context.Context, cidr string) model.A
 	return model.ApplyResultDTO{Status: "applied", Message: "deleted lan " + cidr}
 }
 
+func (f *fakeController) SetDNS(_ context.Context, servers []string) model.DNSApplyResultDTO {
+	f.dnsSets = append(f.dnsSets, append([]string(nil), servers...))
+	if f.dnsResult.Status != "" {
+		return f.dnsResult
+	}
+	return model.DNSApplyResultDTO{Status: "ok", Message: "DNS 已更新"}
+}
+
+func (f *fakeController) ResetDNS(context.Context) model.DNSApplyResultDTO {
+	f.dnsResets++
+	if f.dnsResult.Status != "" {
+		return f.dnsResult
+	}
+	return model.DNSApplyResultDTO{Status: "ok", Message: "已恢复系统原始 DNS"}
+}
+
 func newTestServer(t *testing.T, token string) (*Server, *fakeState, *fakeController) {
 	t.Helper()
 	st := &fakeState{
@@ -78,6 +99,11 @@ func newTestServer(t *testing.T, token string) (*Server, *fakeState, *fakeContro
 		policy: model.PolicyViewDTO{
 			Mode: ModeTunnelOnly, ApplyStatus: "applied",
 			Rules: []model.RouteView{{CIDR: "10.10.5.0/24", Via: "tun", Origin: "server"}},
+		},
+		dns: model.DNSViewDTO{
+			Servers: []string{"8.8.8.8"}, Source: model.DNSSourceCustom,
+			Custom: []string{"8.8.8.8"}, Server: []string{"10.10.5.1"},
+			BackupExists: true, BackupSavedAt: "2026-12-12T10:00:00Z",
 		},
 	}
 	ctl := &fakeController{}
@@ -424,5 +450,160 @@ func TestMethodGuards(t *testing.T) {
 		if rec.Code != http.StatusMethodNotAllowed {
 			t.Errorf("%s %s = %d, 期望 405", tc.method, tc.path, rec.Code)
 		}
+	}
+}
+
+// dnsDataMap 把 envelope.data 解析为通用 map，便于直接断言 json tag。
+func dnsDataMap(t *testing.T, rec *httptest.ResponseRecorder) map[string]interface{} {
+	t.Helper()
+	env := decodeEnvelope(t, rec)
+	raw, err := json.Marshal(env.Data)
+	if err != nil {
+		t.Fatalf("序列化 envelope.data 失败: %v", err)
+	}
+	var got map[string]interface{}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("解析 envelope.data 失败: %v", err)
+	}
+	return got
+}
+
+// TestDNSEndpoints 覆盖三端点：GET 视图、POST 即时设置（含空列表回退）、POST reset。
+func TestDNSEndpoints(t *testing.T) {
+	srv, st, ctl := newTestServer(t, "")
+
+	// GET /api/dns：DNSViewDTO 全 snake_case 字段，且无 PascalCase 键。
+	rec := doRequest(t, srv.Handler(), http.MethodGet, "/api/dns", "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/dns = %d: %s", rec.Code, rec.Body.String())
+	}
+	got := dnsDataMap(t, rec)
+	for key, want := range map[string]interface{}{
+		"source":          model.DNSSourceCustom,
+		"backup_exists":   true,
+		"backup_saved_at": "2026-12-12T10:00:00Z",
+	} {
+		if got[key] != want {
+			t.Errorf("GET /api/dns 字段 %q = %v, 期望 %v", key, got[key], want)
+		}
+	}
+	for _, key := range []string{"servers", "custom", "server"} {
+		if _, ok := got[key]; !ok {
+			t.Errorf("GET /api/dns 缺少 snake_case 字段 %q: %v", key, got)
+		}
+	}
+	for _, bad := range []string{"Servers", "Source", "Custom", "BackupExists", "BackupSavedAt"} {
+		if _, ok := got[bad]; ok {
+			t.Errorf("GET /api/dns 出现 PascalCase 键 %q", bad)
+		}
+	}
+
+	// POST 合法列表：非法 IPv4 在 Web 层过滤并告警，Controller 收到规范化后的列表。
+	st.dns.Source = model.DNSSourceCustom
+	rec = doRequest(t, srv.Handler(), http.MethodPost, "/api/dns",
+		`{"servers":["1.1.1.1"," not-ip ","::1"]}`, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/dns = %d: %s", rec.Code, rec.Body.String())
+	}
+	env := decodeEnvelope(t, rec)
+	if env.Code != 0 || env.Message == "" || !strings.Contains(env.Message, "已忽略 2 项非法 IPv4 DNS") {
+		t.Errorf("POST 告警语义异常: %+v", env)
+	}
+	if len(ctl.dnsSets) != 1 || len(ctl.dnsSets[0]) != 1 || ctl.dnsSets[0][0] != "1.1.1.1" {
+		t.Errorf("SetDNS 参数异常: %+v", ctl.dnsSets)
+	}
+
+	// POST 空数组 = 回退服务端 DNS（Done 语义），必须被接受并透传空列表。
+	rec = doRequest(t, srv.Handler(), http.MethodPost, "/api/dns", `{"servers":[]}`, "")
+	if rec.Code != http.StatusOK || decodeEnvelope(t, rec).Code != 0 {
+		t.Errorf("POST 空数组应成功: %d %s", rec.Code, rec.Body.String())
+	}
+	if len(ctl.dnsSets) != 2 || len(ctl.dnsSets[1]) != 0 {
+		t.Errorf("空数组应透传给 Controller: %+v", ctl.dnsSets)
+	}
+
+	// POST 全非法：Controller 仍收到空列表（回退语义），Web 层把状态标成 fallback。
+	rec = doRequest(t, srv.Handler(), http.MethodPost, "/api/dns", `{"servers":["bad","::1"]}`, "")
+	result := dnsDataMap(t, rec)
+	if result["status"] != "fallback" || !strings.Contains(decodeEnvelope(t, rec).Message, "全部非法") {
+		t.Errorf("全非法应标注 fallback: %+v / %s", result, rec.Body.String())
+	}
+	if len(ctl.dnsSets) != 3 || len(ctl.dnsSets[2]) != 0 {
+		t.Errorf("全非法应传空列表触发回退: %+v", ctl.dnsSets)
+	}
+
+	// POST /api/dns/reset：调用 Controller.ResetDNS，连接保持语义由 Controller 实现。
+	rec = doRequest(t, srv.Handler(), http.MethodPost, "/api/dns/reset", "", "")
+	if rec.Code != http.StatusOK || decodeEnvelope(t, rec).Code != 0 {
+		t.Errorf("POST /api/dns/reset = %d: %s", rec.Code, rec.Body.String())
+	}
+	if ctl.dnsResets != 1 {
+		t.Errorf("ResetDNS 应被调用 1 次, 实际 %d", ctl.dnsResets)
+	}
+}
+
+// TestDNSRequestGuards 验证非法 JSON / 未知字段 / 超长列表 / 错误方法都有护栏且不会误调 Controller。
+func TestDNSRequestGuards(t *testing.T) {
+	srv, _, ctl := newTestServer(t, "")
+
+	tooMany := make([]string, maxDNSServers+1)
+	for i := range tooMany {
+		tooMany[i] = "8.8.8.8"
+	}
+	longBody, err := json.Marshal(map[string][]string{"servers": tooMany})
+	if err != nil {
+		t.Fatalf("构造超长请求体失败: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "非法 JSON", body: `{oops`},
+		{name: "未知字段", body: `{"servers":[],"oops":1}`},
+		{name: "额外 JSON 值", body: `{"servers":[]}{"servers":[]}`},
+		{name: "字段类型错误", body: `{"servers":"8.8.8.8"}`},
+		{name: "超过 16 项", body: string(longBody)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doRequest(t, srv.Handler(), http.MethodPost, "/api/dns", tc.body, "")
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("应 400, 实际 %d: %s", rec.Code, rec.Body.String())
+			}
+			if env := decodeEnvelope(t, rec); env.Code == 0 || env.Message == "" {
+				t.Errorf("错误信封异常: %+v", env)
+			}
+		})
+	}
+	if len(ctl.dnsSets) != 0 || ctl.dnsResets != 0 {
+		t.Errorf("非法请求不应调用 Controller: sets=%d resets=%d", len(ctl.dnsSets), ctl.dnsResets)
+	}
+
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodPut, "/api/dns"},
+		{http.MethodGet, "/api/dns/reset"},
+	} {
+		rec := doRequest(t, srv.Handler(), tc.method, tc.path, "", "")
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Errorf("%s %s 应 405, 实际 %d", tc.method, tc.path, rec.Code)
+		}
+	}
+}
+
+// TestDNSControllerFailureEnvelope 验证 Controller 返回 failed 时不 panic，
+// 沿用既有"HTTP 200 + envelope.message"范式把失败原因交给前端提示。
+func TestDNSControllerFailureEnvelope(t *testing.T) {
+	srv, _, ctl := newTestServer(t, "")
+	ctl.dnsResult = model.DNSApplyResultDTO{Status: "failed", Message: "当前平台不支持 DNS 设置"}
+	rec := doRequest(t, srv.Handler(), http.MethodPost, "/api/dns", `{"servers":["8.8.8.8"]}`, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/dns = %d", rec.Code)
+	}
+	env := decodeEnvelope(t, rec)
+	if env.Message != "当前平台不支持 DNS 设置" {
+		t.Errorf("失败消息透传异常: %+v", env)
+	}
+	got := dnsDataMap(t, rec)
+	if got["status"] != "failed" {
+		t.Errorf("failed 状态应透传: %+v", got)
 	}
 }

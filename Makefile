@@ -6,7 +6,7 @@ BUILDDIR ?= build
 LDFLAGS  ?= -s -w
 GO       ?= go
 
-.PHONY: all build build-windows cross-build package-windows test vet clean
+.PHONY: all build build-windows cross-build package-windows package-macos test vet clean
 
 all: build
 
@@ -18,17 +18,23 @@ build:
 build-windows:
 	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o govpn.exe .
 
-## cross-build: 交叉编译 Linux / macOS / Windows 三平台
+## cross-build: 交叉编译 Linux / macOS(Intel+Apple Silicon) / Windows
 cross-build:
 	mkdir -p $(BUILDDIR)
 	CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BUILDDIR)/$(BINARY)-linux-amd64 .
 	CGO_ENABLED=0 GOOS=darwin  GOARCH=amd64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BUILDDIR)/$(BINARY)-darwin-amd64 .
+	CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BUILDDIR)/$(BINARY)-darwin-arm64 .
 	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BUILDDIR)/$(BINARY)-windows-amd64.exe .
 
 ## package-windows: 打包 exe + 官方签名 wintun.dll + 运行说明为 zip
 ##                    （需先执行 make build-windows，并把 wintun.dll 放到项目根目录）
 package-windows:
 	cmd /c scripts\package-windows.bat
+
+## package-macos: 打包 macOS 双架构二进制 + 运行说明为 zip（需先执行 make cross-build）
+##                产物：dist/govpn-macos-amd64.zip、dist/govpn-macos-arm64.zip
+package-macos:
+	bash scripts/package-macos.sh
 
 ## test: 运行全部单元测试（含 race 检测）
 test:

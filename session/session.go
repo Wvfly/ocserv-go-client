@@ -944,6 +944,9 @@ func (s *Session) Connect(ctx context.Context) error {
 		return fmt.Errorf("session: 保存状态失败: %w", err)
 	}
 	s.stateOK = true
+	// daemon 子进程连接已就绪：经私有 fd 回写 ready，父进程收到才报 -D 启动成功。
+	// 非 daemon 子进程（前台）为 no-op；Once 保证自动重连多轮也只上报一次。
+	daemon.SignalChildReady()
 
 	// 8) 信号监听 + 转发循环（阻塞）。
 	s.watchSignals()

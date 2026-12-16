@@ -279,7 +279,7 @@ sudo ./govpn connect -s vpn.example.com -u alice --password-stdin --insecure
 <summary><b>④ 后台常驻 + Web 管理（推荐生产用法）</b></summary>
 
 ```bash
-# -D 默认开启内置 Web，父进程立即返回
+# -D 默认开启内置 Web；父进程等待连接就绪（最长 30s）才返回，连不上则明确报错
 GOVPN_WEB_TOKEN='s3cr3t' sudo ./govpn connect \
   -s vpn.example.com -u alice --password-stdin -D
 
@@ -339,7 +339,7 @@ sudo ./govpn connect -s ... -u alice --password-stdin \
 | `--reconnect-initial-backoff` | 否 | 1 | 自动重连退避初值（秒） |
 | `--reconnect-max-backoff` | 否 | 30 | 自动重连退避封顶（秒） |
 | `--reconnect-max-attempts` | 否 | 5 | 最大重连次数（1..100），5 次 = 首轮之外最多 5 次重连 |
-| `--daemon, -D` | 否 | 关闭 | 后台守护，父进程启动常驻子进程后立即返回 |
+| `--daemon, -D` | 否 | 关闭 | 后台守护，父进程等待子进程连接就绪（最长 30s）才返回；连不上/超时则强杀并明确报错 |
 | `--web` | 否 | 随 -D | 启用内置 Web 管理页（-D 时默认开，`--web=false` 关闭） |
 | `--listen` | 否 | 127.0.0.1 | Web 监听地址 |
 | `--port` | 否 | 8300 | Web 监听端口 |
@@ -590,7 +590,7 @@ ip route flush table 101
 <details>
 <summary><b>Q：`-d` 和 `-D` 有什么区别？</b></summary>
 
-`-d`（debug）输出调试日志；`-D`（daemon）后台守护、父进程立即返回且默认开启 Web。两者大小写敏感，可同时用。
+`-d`（debug）输出调试日志；`-D`（daemon）后台守护，父进程等待子进程连接就绪（最长 30s）后才返回、默认开启 Web，连不上会明确报错而非"假成功"。两者大小写敏感，可同时用。
 </details>
 
 <details>
@@ -617,6 +617,8 @@ govpn connect -s ... -u alice --password-stdin -D --listen 127.0.0.1 --port 9000
 
 Linux 推荐直接用 systemd（`govpn.service`，`Type=simple` 跑前台，journald 收日志）；检测到 `INVOCATION_ID` 时 `-D` 自动忽略，避免双重脱离。
 Unix 守护只设 `setsid`（与 `setpgid` 同设会触发 EPERM）；self re-exec 用绝对路径规避 Go 的 ErrDot。
+
+> **连接就绪确认（避免"假成功"）**：`-D` 不再在 fork 成功时就报告"已在后台启动"。子进程连接成功后经私有通道（Unix fd4 管道 / Windows 命名管道）回写 ready，父进程等待该信号（上限 30s）才报"已连接"；若子进程回报失败或超时，父进程强杀子进程、清理 PID/state 并以非零退出码明确报错。因此 `-D` 会从"立即返回"变为"阻塞至连上或失败（最长约 30s）"——这是刻意设计，避免后台进程实际没连上却提示成功。
 Windows 的 `-D` 是降级实现（DETACHED 自重启），生产服务化能力列入 P1。
 
 `govpn service install/start/stop/run` 已注册但为 P1 骨架：非 Windows 返回平台不支持，Windows 返回未启用。

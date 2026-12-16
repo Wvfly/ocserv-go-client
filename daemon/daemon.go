@@ -16,6 +16,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/govpn/ocserv-go-client/config"
 	"github.com/govpn/ocserv-go-client/state"
@@ -32,6 +34,11 @@ const (
 	payloadEnvName = "GOVPN_DAEMON_PAYLOAD"
 	// maxPayloadBytes 限制子进程配置读取上限，避免损坏/恶意输入耗尽内存。
 	maxPayloadBytes = 1 << 20
+	// DefaultReadyTimeout 是父进程等待子进程回写 ready 的上限。
+	// 子进程连接成功（或明确失败）后经 IPC 回写，父进程收到才报成功；超时则 Kill + 清理 + 报错。
+	DefaultReadyTimeout = 30 * time.Second
+	// ReadyFD 是子进程 ready 写通道的 fd（fd3 仍是凭据读，见 ChildFDFlagValue）。
+	ReadyFD = 4
 	// daemonLockName / pidFileName / logFileName 均在 state 目录下。
 	daemonLockName = "govpn.daemon.lock"
 	pidFileName    = "govpn.pid"
@@ -48,6 +55,9 @@ var ErrAlreadyRunning = errors.New("已有 govpn 实例在运行")
 var (
 	selfExecutable = os.Executable
 	newExecCommand = exec.Command
+	// childSignalOnce 保证子进程 ready/failed 只上报一次：
+	// 自动重连可能经历多轮连接，但父进程只需首个终态信号（成功或失败）。
+	childSignalOnce sync.Once
 )
 
 // resolveSelfExecutable 返回当前进程可执行文件的绝对路径，供 Spawn self re-exec 使用。
@@ -314,5 +324,27 @@ func RemovePID() error {
 	return nil
 }
 
+// SignalChildReady 由 daemon 子进程在连接成功后调用，经平台私有通道向父进程回写 "ready"。
+// 非 daemon 子进程（前台模式）调用为安全 no-op；多次调用只有首次生效（childSignalOnce）。
+func SignalChildReady() {
+	childSignalOnce.Do(func() { childSignalPlatform("ready", "") })
+}
+
+// SignalChildFailed 由 daemon 子进程在连接失败后调用，经平台私有通道回写 "failed" + 原因。
+// reason 建议先经 reconnect.ClassifyReason / SanitizeReason 归类脱敏后再传入。
+// 非 daemon 子进程（前台模式）调用为安全 no-op；多次调用只有首次生效（childSignalOnce）。
+func SignalChildFailed(reason string) {
+	childSignalOnce.Do(func() { childSignalPlatform("failed", reason) })
+}
+
+// childSignalPlatform 是平台相关的实际回写实现，签名固定为：
+//
+//	childSignalPlatform(kind, reason string)
+//
+// kind 为 "ready" 或 "failed"，reason 为失败原因（ready 时为空串）。
+// 由 daemon_unix.go（!windows，写 ReadyFD）与 daemon_windows.go（windows）分别实现；
+// 两侧都必须以 `if !IsChild() { return }` 开头，保证前台调用为安全 no-op。
+// 本文件只声明契约、不写实现（Go 函数体不能悬空，故以注释固定签名）。
+//
 // Spawn 与 AcquireInstanceLock 由 daemon_unix.go / daemon_windows.go 提供，
-// 平台无关代码（cmd/connect.go）只依赖这两个函数签名，不感知具体 OS。
+// 平台无关代码（cmd/connect.go）只依赖这些函数签名，不感知具体 OS。

@@ -81,8 +81,12 @@ govpn for Windows —— 运行须知
 
 8) v1.8 后台运行与内置 Web（Windows）
 
-   后台运行（降级模式：DETACHED_PROCESS 自重启，父进程立即返回）：
+   后台运行（降级模式：DETACHED_PROCESS 自重启；父进程等待子进程连接就绪，最长 30s）：
      govpn.exe connect --server vpn.example.com --username alice --password-stdin -D
+
+   连接就绪确认：-D 不再在启动子进程时就报告成功；子进程连上后经命名管道回写 ready，
+   父进程收到才报"已连接"。若连不上/超时，父进程强杀子进程、清理 PID/state 并明确报错，
+   因此命令会阻塞至连上或失败（最长约 30s），不会"假成功"。
 
    -D 默认开启内置 Web，默认只监听回环： http://127.0.0.1:8300/
    可用 --web=false 关闭，--listen/--port 修改监听地址端口。

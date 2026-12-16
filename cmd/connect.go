@@ -95,7 +95,7 @@ func init() {
 		"自定义 DNS 服务器，可重复；覆盖服务端下发值；非法项过滤并告警，全部非法回退服务端 DNS")
 
 	// -D 是 daemon；-d 是全局 debug flag（root.go），大小写区分、可同时给出。
-	f.BoolVarP(&flagDaemon, "daemon", "D", false, "后台守护：父进程启动常驻子进程后立即返回（systemd 下自动忽略）")
+	f.BoolVarP(&flagDaemon, "daemon", "D", false, "后台守护：父进程启动常驻子进程并等待连接就绪（约 30s 超时）（systemd 下自动忽略）")
 	f.BoolVar(&flagWeb, "web", false, "启用内置 Web 管理页（-D 时默认开启，可用 --web=false 关闭）")
 	f.StringVar(&flagListen, "listen", config.DefaultWebListen, "Web 监听地址（默认仅回环 127.0.0.1；非回环不再强制 token，不配 token 则 Web 无鉴权、风险自担）")
 	f.IntVar(&flagPort, "port", config.DefaultWebPort, "Web 监听端口（1..65535）")
@@ -166,7 +166,13 @@ func runConnect(cmd *cobra.Command, args []string) error {
 		logger.WithStage(logger.StageCmd).Debugf("daemon 子进程连接参数: %s", cfg.Redacted())
 		// daemon 子进程的 cfg 来自 RedactedClone，Reconnect 配置随值拷贝一并携带；
 		// 统一走分流函数：默认自动重连，--no-auto-reconnect（Enabled=false）回退原路径。
-		return connectWithReconnect(cmd.Context(), cfg)
+		err = connectWithReconnect(cmd.Context(), cfg)
+		if err != nil {
+			// 子进程连接失败：把归类脱敏后的原因经私有 fd 回写父进程，
+			// 由父进程 Kill + 清理 + 明确报错，避免"误报成功"。
+			daemon.SignalChildFailed(reconnect.SanitizeReason(reconnect.ClassifyReason(err)))
+		}
+		return err
 	}
 
 	cfg := config.Default()
@@ -231,7 +237,7 @@ func runConnect(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "govpn 已在后台启动（PID %d）；使用 govpn status 查看状态\n", pid)
+	fmt.Fprintf(os.Stderr, "govpn 已在后台启动并连接成功（PID %d）；使用 govpn status 查看状态\n", pid)
 	return nil
 }
 

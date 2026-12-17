@@ -94,7 +94,7 @@ func TestApplyPlanTwiceSamePlanNoDelete(t *testing.T) {
 			{Dest: mustCIDR(t, "172.16.0.0/12")},
 		},
 		TunnelRoutes: []model.Route{
-			{Dest: mustCIDR(t, "43.138.189.225/32")},
+			{Dest: mustCIDR(t, "203.0.113.77/32")},
 			{Dest: mustCIDR(t, "8.8.8.8/32")},
 			{Dest: mustCIDR(t, "1.1.1.1/32")},
 			{Dest: mustCIDR(t, "9.9.9.9/32")},
@@ -142,7 +142,7 @@ func TestApplyPlanTwiceSamePlanNoDelete(t *testing.T) {
 		"0.0.0.0/0":         false,
 		"10.0.0.0/8":        false,
 		"172.16.0.0/12":     false,
-		"43.138.189.225/32": false,
+		"203.0.113.77/32": false,
 		"8.8.8.8/32":        false,
 		"1.1.1.1/32":        false,
 		"9.9.9.9/32":        false,
@@ -180,7 +180,7 @@ func TestApplyPlanSwitchDeletesOnlyDifference(t *testing.T) {
 
 	def := net.IPNet{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)}
 	lan := mustCIDR(t, "10.0.0.0/8")
-	r1 := mustCIDR(t, "43.138.189.225/32")
+	r1 := mustCIDR(t, "203.0.113.77/32")
 	r2 := mustCIDR(t, "8.8.8.8/32")
 	r3 := mustCIDR(t, "9.9.9.9/32") // 仅旧计划需要，切换后应被删
 
@@ -258,7 +258,7 @@ func TestApplyPlanDeleteFailureKeepsOldRoute(t *testing.T) {
 
 	def := net.IPNet{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)}
 	lan := mustCIDR(t, "10.0.0.0/8")
-	r1 := mustCIDR(t, "43.138.189.225/32")
+	r1 := mustCIDR(t, "203.0.113.77/32")
 	r2 := mustCIDR(t, "8.8.8.8/32")
 	r3 := mustCIDR(t, "9.9.9.9/32")
 

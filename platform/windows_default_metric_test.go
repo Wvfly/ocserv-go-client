@@ -129,7 +129,7 @@ func TestApplyPlanOnlyDefaultRouteHasMetric(t *testing.T) {
 			{Dest: net.IPNet{IP: net.ParseIP("10.0.0.0").To4(), Mask: net.CIDRMask(8, 32)}},
 		},
 		TunnelRoutes: []model.Route{
-			{Dest: net.IPNet{IP: net.ParseIP("43.138.189.225").To4(), Mask: net.CIDRMask(32, 32)}},
+			{Dest: net.IPNet{IP: net.ParseIP("203.0.113.77").To4(), Mask: net.CIDRMask(32, 32)}},
 		},
 	}
 	if err := p.ApplyPlan(plan); err != nil {

@@ -373,8 +373,10 @@ func TestRenderDialogHTMLEscapesPrefs(t *testing.T) {
 
 // TestLoginErrorStripContract 守护登录卡片内嵌错误条的完整契约：样式、元素与
 // 提交前清除逻辑，且在两种 windowKind（主窗口登录首屏 / 凭据弹窗）都必须存在。
-// 写入通道已改为 Go 侧 ExecJS（见 TestLoginErrorJS），前端不再 import runtime.js
-// 监听事件，故这里同时断言已移除旧的 runtime.js login-error 监听，避免死代码回归。
+// Go 侧双通道写入：ExecJS 直写 DOM（见 TestLoginErrorJS）+ EmitEvent 交给 Wails
+// 官方 inline event shim 的 window.wails.Events.On 兜底，另有主动 runtime:ready
+// 握手保证 ExecJS 队列 flush；因此这里断言 shim 监听与握手都必须存在，同时禁止
+// 内嵌页 import /wails/runtime.js（origin=null 用不了）。
 func TestLoginErrorStripContract(t *testing.T) {
 	for name, htmlText := range map[string]string{
 		"主窗口":  RenderLoginHTML(),
@@ -389,20 +391,22 @@ func TestLoginErrorStripContract(t *testing.T) {
 				`white-space:pre-wrap`,       // 多行错误可换行
 				`function clearLoginError()`, // 清除逻辑
 				`clearLoginError();`,         // 提交前调用清除
+				`window.wails.Events.On`,     // 官方 shim 事件监听（非 runtime.js import）
+				`"govpn:login-error"`,        // 与 LoginErrorEvent / EmitEvent 对齐
+				`ev.data`,                    // CustomEvent 的 json:"data" 字段
+				`wails:runtime:ready`,        // 主动握手，兜底 flush ExecJS 队列
 			} {
 				if !strings.Contains(htmlText, token) {
 					t.Errorf("登录 HTML 缺少 %q", token)
 				}
 			}
-			// 旧的事件监听通道必须已删除（内嵌 HTML 页不生效，留着是误导死代码）。
-			for _, dead := range []string{
-				`/wails/runtime.js`,
-				`mod.Events`,
-				`ev.On("govpn:login-error"`,
-			} {
-				if strings.Contains(htmlText, dead) {
-					t.Errorf("登录 HTML 仍含已废弃的事件监听片段 %q", dead)
-				}
+			// 内嵌页 origin=null，import('/wails/runtime.js') 必然失败，禁止死代码回归。
+			if strings.Contains(htmlText, `/wails/runtime.js`) {
+				t.Error("登录 HTML 不应引用内嵌页不可用的 /wails/runtime.js")
+			}
+			// CustomEvent 只有 data 字段，禁止再回退到不存在的 payload。
+			if strings.Contains(htmlText, `ev.payload`) {
+				t.Error("登录 HTML 不应使用 ev.payload（CustomEvent 字段名为 data）")
 			}
 			// 提交前清除必须在「连接」按钮与密码 Enter 两处都发生（定义处无分号，不计入）。
 			if n := strings.Count(htmlText, `clearLoginError();`); n < 2 {
@@ -513,5 +517,43 @@ func TestLoginErrorDwellIsInjectable(t *testing.T) {
 	loginErrorDwell()
 	if calls != 1 {
 		t.Fatalf("loginErrorDwell 桩调用次数 = %d，期望 1", calls)
+	}
+}
+
+// TestCredentialLoginErrorChannelSource 守护凭据弹窗侧的事件通道契约：导出常量、
+// showLoginErrorOnWindow 双通道写入，以及弹窗自身开启 AllowSimpleEventEmit。
+func TestCredentialLoginErrorChannelSource(t *testing.T) {
+	src := promptSource(t)
+
+	if !strings.Contains(src, `LoginErrorEvent = "govpn:login-error"`) {
+		t.Error("缺少导出的 LoginErrorEvent 常量")
+	}
+	start := strings.Index(src, "func showLoginErrorOnWindow(")
+	if start < 0 {
+		t.Fatal("dialog.go 未找到 showLoginErrorOnWindow 定义")
+	}
+	block := src[start:]
+	if end := strings.Index(block, "\n}\n"); end >= 0 {
+		block = block[:end]
+	}
+	for _, token := range []string{
+		`win.ExecJS(LoginErrorJS(msg))`,
+		`win.EmitEvent(LoginErrorEvent, msg)`,
+	} {
+		if !strings.Contains(block, token) {
+			t.Errorf("showLoginErrorOnWindow 缺少 %q", token)
+		}
+	}
+
+	start = strings.Index(src, "app.Window.NewWithOptions(")
+	if start < 0 {
+		t.Fatal("dialog.go 未找到凭据弹窗 NewWithOptions 调用")
+	}
+	block = src[start:]
+	if end := strings.Index(block, "\n\t})"); end >= 0 {
+		block = block[:end]
+	}
+	if !strings.Contains(block, `AllowSimpleEventEmit: true`) {
+		t.Error("凭据弹窗 HTML 内嵌页未开启 AllowSimpleEventEmit")
 	}
 }

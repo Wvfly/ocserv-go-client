@@ -56,8 +56,6 @@ const (
 	sizeMaxWidth  = 1280
 	sizeMinHeight = 300
 	sizeMaxHeight = 1000
-	// statusPollInterval 是连接态轮询间隔；仅连接成功后切页一次。
-	statusPollInterval = 1 * time.Second
 	// backendCleanupTimeout 是退出时通知后端断开的上限，避免长时间阻塞 Wails 退出流程。
 	backendCleanupTimeout = 2 * time.Second
 	// statusSwitchFade 是登录页遮罩淡入时长；先让登录表单淡出到背景色，
@@ -71,6 +69,18 @@ const (
 	// veilOnJS 给登录页盖一层与背景同色的遮罩并淡入。登录页若未定义 govpnVeil，
 	// 这段 JS 自行创建一个覆盖层，确保凭据弹窗等共用 HTML 也能安全调用（无副作用）。
 	veilOnJS = `(function(){var v=document.getElementById('govpn-veil');if(!v){v=document.createElement('div');v.id='govpn-veil';v.style.cssText='position:fixed;inset:0;background:#F5F1E9;opacity:0;transition:opacity .16s ease;pointer-events:none;z-index:2147483647';document.body.appendChild(v);}requestAnimationFrame(function(){v.style.opacity='1';});})()`
+)
+
+// 连接态轮询的可注入参数。做成包级变量而非常量，便于单测用极小间隔驱动多轮
+// 确认、以阈值 1 保持“单轮即弹”的旧断言；生产默认行为保持不变。
+var (
+	// statusPollInterval 是连接态轮询间隔；仅连接成功后切页一次。
+	statusPollInterval = 1 * time.Second
+	// statusFailConfirmPolls 是“连续失败确认”阈值：连续读到相同失败达到该轮数
+	// 才确认真失败并弹窗退出。默认 2 用于规避残留 failed 窗口——凭据提交后到
+	// 后端处理 POST /api/connect 之间，/api/status 仍可能返回上一次的 failed +
+	// last_error；若首轮读到就弹窗并退出，会误杀 watcher，后端随后连上却无人轮询切页。
+	statusFailConfirmPolls = 2
 )
 
 // desktopShell 是桌面壳的应用对象，把入口文件的装配逻辑收敛到方法中。
@@ -99,15 +109,18 @@ type desktopShell struct {
 	watcherLaunch func(string) // 生产为 watchStatusPage，测试可替换为轻量桩
 }
 
-// showLoginErrorFn 是“登录失败在登录页给可见提示”的可注入点：生产用 ExecJS
-// 把失败原因直接写进主窗口登录卡片的内嵌提示条（取代突兀的模态弹窗）；这条通道
-// 已在真机验证可用，不依赖前端 import runtime.js 监听事件（内嵌 HTML 页不生效）。
+// showLoginErrorFn 是“登录失败在登录页给可见提示”的可注入点：双通道写入
+// #loginError——ExecJS 直写 DOM，外加 EmitEvent 交给 Wails 官方 inline event shim
+// 的 window.wails.Events.On 兜底。内嵌 HTML 页 origin=null 无法 import runtime.js，
+// 因此主窗口必须开启 WebviewWindowOptions.AllowSimpleEventEmit：该选项既注入 shim，
+// 又让 shim 发出 wails:runtime:ready，使此前排队未执行的 ExecJS 真正落地。
 // 单测替换为记录调用，避免依赖真实 GUI。win 为 nil 时静默返回。
 var showLoginErrorFn = func(win *application.WebviewWindow, msg string) {
 	if win == nil {
 		return
 	}
 	win.ExecJS(credential.LoginErrorJS(msg))
+	win.EmitEvent(credential.LoginErrorEvent, msg)
 }
 
 // isCertificateError 以大小写不敏感的子串匹配判定失败原因是否命中证书/TLS 特征。
@@ -176,6 +189,9 @@ func newDesktopShell() (*application.App, *desktopShell) {
 		Hidden:          false,
 		HideOnEscape:    false,
 		DevToolsEnabled: false,
+		// 内嵌登录页靠官方 shim 安装 window.wails.Events 并触发 runtime:ready，
+		// 否则 ExecJS 只会进 pendingJS 队列永不执行（真机无提示的根因）。
+		AllowSimpleEventEmit: true,
 	})
 
 	// 关闭主窗口只隐藏，托盘常驻；RegisterHook 是同步 hook，可可靠取消默认关闭动作。
@@ -452,8 +468,16 @@ func statusPageURL(base string) string {
 //   - 单次 /api/status 失败（err != nil）绝不退出，下一轮继续；
 //   - 每轮以 debug 级记录 connected/online/status/err，便于真机日志确认后端真实返回；
 //   - 成功切页前先 SetMinSize + SetSize 把登录小框放大为状态窗，再 Show 与 SetURL；
-//   - 失败终态不切页（用户需留在登录页改配置/重试），弹窗后本轮 watcher 结束；
+//   - 失败终态不切页（用户需留在登录页改配置/重试），确认后弹窗并结束本轮 watcher；
+//   - 失败需连续两轮读到相同原因才确认，规避残留 failed 误杀 watcher（见下）；
 //   - 退出时清空 watcherAlive，允许后续连接提交重新唤醒。
+//
+// 为何要连续失败确认：凭据提交（handleRawMessage 清 lastShownError + 唤醒 watcher）
+// 与真正 POST /api/connect（credential 包另一个 goroutine）并不同步。后端在
+// POST /api/connect 的同步路径里才把 status/last_error 清空，因此存在极短窗口，
+// /api/status 仍返回上一次 failed。若 watcher 首轮读到就弹窗并 return，残留失败
+// 会误杀 watcher，后端随后连上却无人轮询切页——真机“停在登录页+残留错误提示”的根因。
+// 未达阈值时既不弹提示也不退出，等下一轮；若后端已清空或已 connected，pending 自然清零。
 //
 // 断开后不自动切回登录页：状态页上的操作（断开、重连、切换主题）不应被强制踢走；
 // 如需重新登录，用户可经托盘「打开管理页」或再次点连接。
@@ -504,6 +528,16 @@ func (s *desktopShell) watchStatusPage(base string) {
 	ticker := time.NewTicker(statusPollInterval)
 	defer ticker.Stop()
 
+	// 连续失败确认的局部状态（watcher 单实例，无需提升到 shell 字段）：
+	// 残留 failed 只出现极短窗口，首轮读到就弹窗退出会误杀 watcher。
+	pendingFailError := ""
+	consecutiveFails := 0
+	// 阈值至少为 1，防止误配置成 0/负数时破坏确认语义。
+	confirmPolls := statusFailConfirmPolls
+	if confirmPolls < 1 {
+		confirmPolls = 1
+	}
+
 	for {
 		connected, online, status, lastError, err := api.StatusFull(s.ctx, base)
 		// 只记录连接态与错误，不含任何凭据。限频在 debug 级，真机排查时据此
@@ -526,25 +560,43 @@ func (s *desktopShell) watchStatusPage(base string) {
 			return
 		}
 
-		// 失败终态：后端已放弃重试，last_error 是脱敏后的失败原因。此刻用户仍
-		// 停留在登录页，必须给可见提示（否则就是“点了连接毫无反应”）。
-		// 不切到状态页：用户需留在登录页改配置（如勾选跳过证书校验）后重试。
-		// 相同原因只弹一次；弹窗后本轮 watcher 结束，下次 govpn:cred: 会重新唤醒。
+		// 失败终态：last_error 是脱敏后的失败原因。连续读到相同失败达到阈值才
+		// 确认真失败——未达阈值时既不弹提示也不退出，让下一轮有机会读到后端
+		// 已清空（""）或已 connected 的新状态，避免残留 failed 误杀 watcher。
 		if err == nil && status == failedLinkStatus && strings.TrimSpace(lastError) != "" {
-			s.mu.Lock()
-			alreadyShown := s.lastShownError == lastError
-			if !alreadyShown {
-				s.lastShownError = lastError
+			if lastError == pendingFailError {
+				consecutiveFails++
+			} else {
+				pendingFailError = lastError
+				consecutiveFails = 1
 			}
-			s.mu.Unlock()
-			if !alreadyShown {
-				slog.Warn("连接失败，在登录页提示用户", "base", base, "lastError", lastError)
-				showLoginErrorFn(s.window, loginErrorNotice(lastError))
+			if consecutiveFails >= confirmPolls {
+				// 确认真失败：用户仍停留在登录页，给可见提示（否则就是“点了连接
+				// 毫无反应”）。不切到状态页，用户需留在登录页改配置后重试。
+				// 相同原因只弹一次；弹窗后本轮 watcher 结束，下次 govpn:cred: 重新唤醒。
+				s.mu.Lock()
+				alreadyShown := s.lastShownError == lastError
+				if !alreadyShown {
+					s.lastShownError = lastError
+				}
+				s.mu.Unlock()
+				if !alreadyShown {
+					slog.Warn("连接失败，在登录页提示用户", "base", base,
+						"lastError", lastError, "confirmPolls", consecutiveFails)
+					showLoginErrorFn(s.window, loginErrorNotice(lastError))
+				}
+				return
 			}
-			return
+			slog.Debug("失败终态待确认，暂不弹提示也不退出 watcher", "base", base,
+				"lastError", lastError, "consecutiveFails", consecutiveFails, "confirmPolls", confirmPolls)
+		} else {
+			// 任何非 failed 状态（含 ""、connected、reconnecting）或 err != nil：
+			// 清空确认计数，避免跨状态残留的失败累计成“真失败”。
+			pendingFailError = ""
+			consecutiveFails = 0
 		}
 
-		// err != nil、或 connected==false 且非失败终态，都继续下一轮，绝不因单次失败退出。
+		// 单次读取失败或未达确认阈值，都继续下一轮，绝不因单次失败退出。
 		select {
 		case <-s.ctx.Done():
 			return

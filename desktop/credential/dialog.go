@@ -27,23 +27,29 @@ const (
 	// themeMessagePrefix 是主题色点通知壳侧写入偏好的私有前缀。
 	themeMessagePrefix = "govpn:theme:"
 	promptTimeout      = 2 * time.Minute
+	// LoginErrorEvent 是 Go 侧失败提示事件名；内嵌登录页通过官方 shim
+	// window.wails.Events.On 接收，事件对象的 data 字段即提示文案。
+	LoginErrorEvent = "govpn:login-error"
 )
 
 // LoginErrorJS 返回一段自执行 JS：把失败原因写入登录卡片内嵌提示条并令其显示。
 // 用 strconv.Quote 生成 JS 字符串字面量，正确转义引号/换行/反斜杠/控制字符，
-// 避免注入与语法错误。走 ExecJS 直写 DOM，不依赖前端 import runtime.js 监听事件
-// （内嵌 HTML 页里那条路径不生效，已由真机日志证实）。
+// 避免注入与语法错误。作为 ExecJS 通道使用；事件通道由 LoginErrorEvent + 官方
+// shim 的 window.wails.Events.On 兜底，内嵌页仍不能 import /wails/runtime.js。
 func LoginErrorJS(msg string) string {
 	return "(function(){var b=document.getElementById('loginError');if(b){b.textContent=" + strconv.Quote(msg) + ";b.hidden=false;}})()"
 }
 
-// showLoginErrorOnWindow 通过 ExecJS 直接把失败原因写进指定窗口登录卡片的内嵌提示条，
-// 取代突兀的模态 Dialog。win 为 nil 时静默返回（无 GUI/后端未就绪场景）。
+// showLoginErrorOnWindow 双通道把失败原因写进指定窗口登录卡片的内嵌提示条：
+// ExecJS 直写 DOM + EmitEvent 经官方 inline event shim 写 DOM；取代突兀的模态 Dialog。
+// 两个通道都要求窗口开启 AllowSimpleEventEmit，否则 ExecJS 排队不执行、事件无接收方。
+// win 为 nil 时静默返回（无 GUI/后端未就绪场景）。
 func showLoginErrorOnWindow(win application.Window, msg string) {
 	if win == nil || msg == "" {
 		return
 	}
 	win.ExecJS(LoginErrorJS(msg))
+	win.EmitEvent(LoginErrorEvent, msg)
 }
 
 // loginErrorDwell 在 ExecJS 写入提示条之后、关闭凭据弹窗之前留出短暂驻留，
@@ -237,6 +243,8 @@ func Prompt(app *application.App, _ *application.WebviewWindow, pid int) (Creden
 		AlwaysOnTop:   true,
 		Frameless:     false,
 		DisableResize: true,
+		// 凭据弹窗也是 HTML 内嵌页，需要 shim 打通 ExecJS 与事件双通道。
+		AllowSimpleEventEmit: true,
 	})
 
 	windowID := dialog.ID()
@@ -729,8 +737,31 @@ func renderDialogHTMLWithWindow(prefs localPrefs, windowKind string) string {
     var box = document.getElementById("loginError");
     if (box) { box.hidden = true; box.textContent = ""; }
   }
-  // 登录失败提示由 Go 侧 ExecJS 直接写入 #loginError（见 credential.LoginErrorJS），
-  // 不依赖前端 import runtime.js 监听事件——内嵌 HTML 页里那条路径不生效。
+  // 登录失败提示双通道写入 #loginError：Go 侧 ExecJS 直写 DOM（见 credential.LoginErrorJS），
+  // 另一路走官方 inline event shim 的 window.wails.Events.On。内嵌页 origin=null，
+  // 不能用 HTTP 运行时模块 import；shim 由 AllowSimpleEventEmit 注入，故此处只
+  // 做防御性注册：window.wails 尚未注入或 On 不存在时静默跳过，不影响提交逻辑。
+  // 事件对象字段名为 data（Wails CustomEvent 的 json:"data"），不用 payload。
+  try {
+    if (window.wails && window.wails.Events && typeof window.wails.Events.On === "function") {
+      window.wails.Events.On("govpn:login-error", function (ev) {
+        var text = ev && ev.data != null ? String(ev.data) : "";
+        if (!text) return;
+        var box = document.getElementById("loginError");
+        if (box) { box.textContent = text; box.hidden = false; }
+      });
+    }
+  } catch (_) { /* 事件通道不可用时保留 ExecJS 通道，不阻断页面其它逻辑 */ }
+  // 主动向 Wails 报到：让 runtimeLoaded=true 并 flush pendingJS（ExecJS 通道）。
+  // 与 AllowSimpleEventEmit 注入的官方 shim 自动握手幂等：第二次队列为空、无监听者。
+  function announceRuntimeReady() {
+    if (window._wails && typeof window._wails.invoke === "function") {
+      window._wails.invoke("wails:runtime:ready");
+    } else {
+      setTimeout(announceRuntimeReady, 30);
+    }
+  }
+  announceRuntimeReady();
   function applyTheme(name, notify) {
     if (!colors[name]) return;
     currentTheme = name;

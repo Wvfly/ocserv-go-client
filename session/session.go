@@ -124,6 +124,18 @@ func (s *Session) UserInitiated() bool {
 	return s != nil && s.userDisconnect.Load()
 }
 
+// RequestDisconnect 供常驻管理后端主动断开当前会话：置 userDisconnect 标记并取消 runCtx，
+// 使 Connect 的 defer Close 走正常清理路径，不被 reconnect 误判为异常掉线。幂等。
+func (s *Session) RequestDisconnect() {
+	if s == nil {
+		return
+	}
+	s.userDisconnect.Store(true)
+	if s.cancel != nil {
+		s.cancel()
+	}
+}
+
 // ---- web.StateProvider 实现：进程内快照，零 IPC ----
 
 // publishSnapshot 发布连接快照（由 Connect 单写）。

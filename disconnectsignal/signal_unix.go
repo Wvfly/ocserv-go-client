@@ -29,6 +29,12 @@ func Serve(pid int, onShutdown func(reason string)) (stop func(), err error) {
 	return func() {}, nil
 }
 
+// TerminationSignals 返回本平台用于优雅退出的信号集合。
+// cmd 层通过它注册 signal.NotifyContext，无需出现任何 GOOS 分支。
+func TerminationSignals() []os.Signal {
+	return []os.Signal{os.Interrupt, syscall.SIGTERM}
+}
+
 // Advice 返回 Unix 平台排障建议，供 cmd/disconnect.go 拼接错误文案，
 // 使 cmd 层无需任何 GOOS 分支。
 func Advice() string {

@@ -14,9 +14,11 @@ all: build
 build:
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BINARY) .
 
-## build-windows: 构建 Windows amd64 可执行文件（CGO_ENABLED=0，产出 govpn.exe）
+## build-windows: 构建 Windows amd64 可执行文件（CGO_ENABLED=0）
+##                同时产出 govpn-ui.exe（GUI 子系统，GUI 壳提权默认）与 govpn.exe（CUI，CLI/回退）
 build-windows:
 	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o govpn.exe .
+	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 $(GO) build -trimpath -ldflags "$(LDFLAGS) -H windowsgui" -o govpn-ui.exe .
 
 ## cross-build: 交叉编译 Linux / macOS(Intel+Apple Silicon) / Windows
 cross-build:

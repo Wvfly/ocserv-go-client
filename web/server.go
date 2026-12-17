@@ -29,8 +29,21 @@ type Server struct {
 	auth       *Authenticator
 	addr       string
 
+	// connectCtl 可选：连接生命周期控制器（ui-daemon 注入）。
+	// 未注入（nil）时 /api/connect 与 /api/disconnect 返回 501。
+	connectCtl ConnectController
+
+	// themeCtl 可选：主题偏好控制器（ui-daemon 注入）。
+	// 未注入（nil）时 /api/theme GET 返回默认 ink_blue，POST 不落盘只回显规范值。
+	// 必须在 Start 之前通过 SetThemeController 注入，避免与请求处理并发写。
+	themeCtl ThemeController
+
 	done      chan struct{}
 	closeOnce sync.Once
+
+	// shutdownOnce 保证 RequestShutdown 只启动一次后台关闭，
+	// 避免退出端点被重复调用时创建多个关闭 goroutine。
+	shutdownOnce sync.Once
 }
 
 // New 构造 Web 服务。
@@ -70,6 +83,23 @@ func New(cfg config.WebConfig, state StateProvider, controller Controller) (*Ser
 	return s, nil
 }
 
+// NewWithConnect 在 New 基础上注入连接控制器（供 ui-daemon 使用）。
+func NewWithConnect(cfg config.WebConfig, state StateProvider, controller Controller,
+	connectCtl ConnectController) (*Server, error) {
+	s, err := New(cfg, state, controller)
+	if err != nil {
+		return nil, err
+	}
+	s.connectCtl = connectCtl
+	return s, nil
+}
+
+// SetThemeController 注入主题偏好控制器；须在 Start 之前调用。
+// 传 nil 显式清空注入，端点回退到默认值/纯回显（无磁盘副作用）。
+func (s *Server) SetThemeController(t ThemeController) {
+	s.themeCtl = t
+}
+
 // Addr 返回实际监听地址（host:port）。
 func (s *Server) Addr() string { return s.addr }
 
@@ -105,4 +135,21 @@ func (s *Server) Close() error {
 		return fmt.Errorf("Web 服务关闭失败: %w", err)
 	}
 	return nil
+}
+
+// RequestShutdown 请求优雅停止 HTTP 服务，使阻塞中的 Start 返回，进而让调用方进程自然退出。
+//
+// 用途：桌面壳（普通权限）退出托盘时需要结束以管理员权限常驻的 ui-daemon；
+// Windows 低完整性进程无法 Kill 高完整性进程，因此改为让后端自行退出。
+//
+// 幂等，可并发多次调用。关闭动作放入独立 goroutine：触发者通常是 handleQuit，
+// 它正运行在 httpSrv.Serve 的某个活动请求连接上，而 Close 内部的 Shutdown 会
+// 等待所有活动连接转为空闲；若同步等待会与当前请求自身形成互等，直到 5s 超时。
+// 异步触发后当前 handler 可先写回响应、让连接转空闲，Shutdown 随即优雅完成。
+func (s *Server) RequestShutdown() {
+	s.shutdownOnce.Do(func() {
+		go func() {
+			_ = s.Close()
+		}()
+	})
 }

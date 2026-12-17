@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- 模板文件：本期未签名、未公证。bundle ID 为占位值，发布前可按发行方修改。 -->
+	<key>CFBundleName</key>
+	<string>govpn</string>
+	<key>CFBundleDisplayName</key>
+	<string>govpn 桌面端</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.govpn.desktop</string>
+	<key>CFBundleExecutable</key>
+	<string>govpn-desktop</string>
+	<key>CFBundleIconFile</key>
+	<string>icon.icns</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>11.0</string>
+	<!-- 设计裁决 Q4=否：保留 Dock 图标（不启用 dockless 后台模式）；关闭窗口只隐藏，退出请用托盘菜单。 -->
+</dict>
+</plist>

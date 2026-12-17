@@ -135,6 +135,48 @@ type PolicyViewDTO struct {
 	LANExcludes []string `json:"lan_excludes"`
 }
 
+// ConnectRequestDTO 是 POST /api/connect 的请求体（刻意不含任何凭据字段）。
+// 密码只经本机凭据 IPC 投递，任何情况下都不得进入本结构或 REST body。
+type ConnectRequestDTO struct {
+	RouteMode   string `json:"route_mode,omitempty"`
+	Server      string `json:"server,omitempty"`
+	Username    string `json:"username,omitempty"`
+	Auth        string `json:"auth,omitempty"`
+	Fingerprint string `json:"fingerprint,omitempty"`
+	DTLS        bool   `json:"dtls,omitempty"`
+
+	// ---- 登录页高级参数（全部 omitempty，空值不覆盖 daemon 基础配置）----
+	CertFile                string   `json:"cert_file,omitempty"`
+	KeyFile                 string   `json:"key_file,omitempty"`
+	UserAgent               string   `json:"user_agent,omitempty"`
+	CAFile                  string   `json:"ca_file,omitempty"`
+	Insecure                bool     `json:"insecure,omitempty"`
+	MTU                     int      `json:"mtu,omitempty"`
+	NoAutoReconnect         bool     `json:"no_auto_reconnect,omitempty"`
+	ReconnectInitialBackoff int      `json:"reconnect_initial_backoff,omitempty"`
+	ReconnectMaxBackoff     int      `json:"reconnect_max_backoff,omitempty"`
+	ReconnectMaxAttempts    int      `json:"reconnect_max_attempts,omitempty"`
+	DNS                     []string `json:"dns,omitempty"`
+}
+
+// ThemeDTO 是 GET/POST /api/theme 的请求/响应 data（四套主题之一）。
+type ThemeDTO struct {
+	Theme string `json:"theme"`
+}
+
+// ConnectResultDTO 是 POST /api/connect 的响应 data。
+type ConnectResultDTO struct {
+	Status  string `json:"status"`
+	Message string `json:"message"`
+	PID     int    `json:"pid,omitempty"`
+}
+
+// DisconnectResultDTO 是 POST /api/disconnect 的响应 data。
+type DisconnectResultDTO struct {
+	Status  string `json:"status"`
+	Message string `json:"message"`
+}
+
 // APIEnvelope 是统一 API 响应包装：{code, data, message}，code=0 成功、非 0 失败，
 // HTTP 状态码由 handler 同步设置。Data 可为上述任一 DTO 或 nil。
 type APIEnvelope struct {

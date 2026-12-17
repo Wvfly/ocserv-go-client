@@ -5,6 +5,8 @@ govpn
 govpn-linux-*
 govpn-darwin-*
 govpn-windows-*
+# 桌面壳二进制（desktop/ 与 desktop/build/ 下的 govpn-desktop-*）
+govpn-desktop-*
 *.test
 
 # 打包产物
@@ -16,8 +18,10 @@ wintun.dll
 
 # 临时构建/测试缓存目录
 tmp/
+_pkg_tmp/
 
 # ===== 系统/编辑器文件 =====
+.idea/
 .DS_Store
 Thumbs.db
 *.swp

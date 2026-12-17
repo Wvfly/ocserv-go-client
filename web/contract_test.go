@@ -142,3 +142,52 @@ func TestDNSEndpointsContract(t *testing.T) {
 		}
 	}
 }
+
+// TestConnectEndpointsContract 守护连接控制两端点：后端必须注册；
+// 「断开」仍由页面直接 POST /api/disconnect（连接改走桌面壳凭据弹窗，见下一用例）。
+func TestConnectEndpointsContract(t *testing.T) {
+	api := readWebSource(t, "api.go")
+	html := readAppHTML(t)
+	for _, endpoint := range []string{"/api/connect", "/api/disconnect"} {
+		if !strings.Contains(api, `"`+endpoint+`"`) {
+			t.Errorf("api.go 未注册端点 %q", endpoint)
+		}
+	}
+	if !strings.Contains(html, `api("/api/disconnect", {method:"POST"`) {
+		t.Errorf("app.html 未调用断开端点 %q", `api("/api/disconnect", {method:"POST"`)
+	}
+}
+
+// TestConnectUsesShellCredentialDialog 守护页面「连接」与桌面壳凭据弹窗的契约：
+// 必须经 Wails 桥接发 govpn:ui-connect，且不得再用空 body 直 POST /api/connect
+// （那会绕过凭据输入，必然因缺凭据失败）。
+func TestConnectUsesShellCredentialDialog(t *testing.T) {
+	html := readAppHTML(t)
+	for _, token := range []string{
+		`window._wails.invoke`,
+		`govpn:ui-connect`,
+	} {
+		if !strings.Contains(html, token) {
+			t.Errorf("app.html 缺少桌面壳凭据弹窗桥接标识 %q", token)
+		}
+	}
+	// 宽松匹配 /api/connect 后紧跟含空 body:{} 的调用，避免误伤其它 POST。
+	if regexp.MustCompile(`api\("/api/connect"[^)\n]*body:\{\}`).MatchString(html) {
+		t.Errorf("app.html 仍以空 body 直接 POST /api/connect，会绕过凭据弹窗导致连接失败")
+	}
+}
+
+// TestStatusPageFadeInContract 守护状态页入场淡入动画：
+// 桌面壳切页时先让登录页遮罩淡入，再加载状态页；状态页必须自带淡入动画
+// 才能与暖白背景无缝衔接，否则会看到"从左上角刷出"的突兀感。
+func TestStatusPageFadeInContract(t *testing.T) {
+	html := readAppHTML(t)
+	for _, token := range []string{
+		"@keyframes govpnPageIn",
+		"animation:govpnPageIn",
+	} {
+		if !strings.Contains(html, token) {
+			t.Errorf("app.html 缺少状态页淡入契约标识 %q", token)
+		}
+	}
+}

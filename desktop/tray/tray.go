@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +21,25 @@ import (
 
 const refreshInterval = 5 * time.Second
 
+// blinkInterval 是重连期亮绿/暗绿交替周期。
+const blinkInterval = 500 * time.Millisecond
+
+// trayTooltip 是托盘悬停文字。Wails 的 updateIcon 在换图标时发出的
+// NIM_MODIFY(NIF_ICON) 携带空 SzTip，部分 Windows 版本会据此清掉已显示的
+// tooltip，所以每次换图标后必须重新下发（见 setTrayIconBoth）。
+const trayTooltip = "govpn 安全接入客户端"
+
+// trayIconKind 是可测试的图标选择结果：phase 参数在此展开为两帧，
+// 使「状态 → 图标」映射完全由纯函数决定，不依赖 GUI。
+type trayIconKind int
+
+const (
+	trayIconDisconnected trayIconKind = iota
+	trayIconConnected
+	trayIconReconnectingBright
+	trayIconReconnectingDim
+)
+
 var state = struct {
 	mu             sync.RWMutex
 	base           string
@@ -27,6 +47,12 @@ var state = struct {
 	statusItem     *application.MenuItem
 	connectItem    *application.MenuItem
 	disconnectItem *application.MenuItem
+	// systray / appCtx 供运行时 SetIcon 使用；iconMu 串行化 SetIcon，
+	// blinkCancel 保证重连闪烁 goroutine 幂等启停（每 5 秒轮询不重复创建）。
+	systray     *application.SystemTray
+	appCtx      context.Context
+	iconMu      sync.Mutex
+	blinkCancel context.CancelFunc
 }{}
 
 // Build 创建托盘与菜单，并启动周期性状态刷新。
@@ -42,11 +68,28 @@ func Build(app *application.App, win *application.WebviewWindow, baseURL string)
 	state.mu.Unlock()
 
 	systray := app.SystemTray.New()
-	systray.SetIcon(assets.Icon()).
-		SetDarkModeIcon(assets.DarkIcon()).
-		SetTemplateIcon(assets.TemplateIcon())
+	if runtime.GOOS == "windows" {
+		// 初始必须明暗两套同为「未连接实心红」：Windows 托盘按系统主题在
+		// light/dark 两槽间选图（updateIcon），若暗色槽是旧描边图且 SetIcon
+		// 又不同步暗色，深色任务栏会一直显示旧图。macOS 不走本分支。
+		systray.SetIcon(assets.DisconnectedIcon()).
+			SetDarkModeIcon(assets.DisconnectedIcon())
+	} else {
+		// macOS 菜单栏恢复原样：单色描边模板图标，由系统按菜单栏深浅自动反色。
+		// 用户真正要改的是底部 Dock 图标（由 app.go 的 Options.Icon 控制），
+		// 菜单栏图标保持项目原有的模板图标，不做彩色徽章化。
+		systray.SetIcon(assets.Icon()).
+			SetDarkModeIcon(assets.DarkIcon()).
+			SetTemplateIcon(assets.TemplateIcon())
+	}
+	state.mu.Lock()
+	state.systray = systray
+	state.appCtx = app.Context()
+	state.mu.Unlock()
+	// 初始按未连接显示实心红；真实状态由后续 refreshStatus 覆盖。
+	applyTrayIcon(trayIconDisconnected)
 	systray.SetLabel("govpn")
-	systray.SetTooltip("govpn 安全接入客户端")
+	systray.SetTooltip(trayTooltip)
 
 	menu := app.NewMenu()
 	statusItem := menu.Add("状态：正在检查…")
@@ -219,6 +262,136 @@ func menuEnabled(status string, connected bool, online bool) (connectEnabled boo
 	return !active, active
 }
 
+// iconForState 是「状态 → 托盘图标」的纯函数，便于无 GUI 单测。
+//
+//   - connected=true：实心绿（即使 status 仍是 reconnecting，以 DTO 为准）；
+//   - connected=false 且 status∈{reconnecting,connecting} 且后端在线：绿色闪烁，
+//     phase 决定当前是亮绿帧还是暗绿帧；
+//   - 其余（未连接、failed、后端不可用）：实心红。
+func iconForState(status string, connected bool, online bool, phase bool) trayIconKind {
+	if connected {
+		return trayIconConnected
+	}
+	if online && linkActive(status, false) {
+		if phase {
+			return trayIconReconnectingBright
+		}
+		return trayIconReconnectingDim
+	}
+	return trayIconDisconnected
+}
+
+// applyTrayIcon 把图标类别应用到系统托盘。
+//
+// macOS 不走这里：菜单栏保持原单色模板图标（系统按深浅反色），
+// 因此 applyTrayIcon 的状态变色/闪烁仍只对 Windows 生效。
+//
+// Wails v3.1.0 的 SystemTray.SetIcon 内部走 InvokeSync（切到 UI 线程并等待），
+// 故所有调用都放进独立 goroutine，避免从 UI 线程重入死锁。iconMu 串行化
+// SetIcon，blinkCancel 保证闪烁任务幂等启停。
+func applyTrayIcon(kind trayIconKind) {
+	if runtime.GOOS != "windows" {
+		return
+	}
+
+	state.mu.RLock()
+	systray := state.systray
+	appCtx := state.appCtx
+	state.mu.RUnlock()
+	if systray == nil {
+		return
+	}
+
+	if kind == trayIconReconnectingBright || kind == trayIconReconnectingDim {
+		state.mu.Lock()
+		if state.blinkCancel == nil {
+			ctx := appCtx
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			blinkCtx, cancel := context.WithCancel(ctx)
+			state.blinkCancel = cancel
+			state.mu.Unlock()
+			startBlink(blinkCtx, systray)
+		} else {
+			state.mu.Unlock()
+		}
+		return
+	}
+
+	// 离开重连期：先取消闪烁，再写静态图标。
+	state.mu.Lock()
+	cancel := state.blinkCancel
+	state.blinkCancel = nil
+	state.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+
+	var icon []byte
+	if kind == trayIconConnected {
+		icon = assets.ConnectedIcon()
+	} else {
+		icon = assets.DisconnectedIcon()
+	}
+	go func() {
+		state.iconMu.Lock()
+		defer state.iconMu.Unlock()
+		setTrayIconBoth(systray, icon)
+	}()
+}
+
+// setTrayIconBoth 同时更新 Windows 托盘的明暗两套图标。
+//
+// Wails v3.1.0 的 Windows 托盘按系统主题在 lightModeIcon / darkModeIcon 间切换
+// （systemtray_windows.go updateIcon：IsSystemCurrentlyDarkMode() 选 dark）。
+// 只调 SetIcon 只更新 lightModeIcon；其暗色同步条件是 darkModeIcon==0 或
+// darkModeIcon==oldLight，而 Build 里 SetDarkModeIcon(assets.DarkIcon()) 把暗色
+// 设成了旧描边图（≠oldLight），导致深色任务栏永远显示那张旧图、看不到变色。
+// 因此每次状态变更必须明暗两套一起写，调用方需持有 state.iconMu。
+func setTrayIconBoth(systray *application.SystemTray, icon []byte) {
+	systray.SetIcon(icon)
+	systray.SetDarkModeIcon(icon)
+	// 换图标后重新下发 tooltip：Wails updateIcon 的 NIM_MODIFY(NIF_ICON) 用空
+	// SzTip 构造 NOTIFYICONDATA，部分 Windows 版本据此清空悬停文字。这里补发
+	// NIF_TIP|NIF_SHOWTIP 恢复。InvokeSync 由 SetTooltip 内部处理，需在 goroutine
+	// 调用本函数（所有调用点均满足），避免 UI 线程重入死锁。
+	systray.SetTooltip(trayTooltip)
+}
+
+// startBlink 启动唯一的绿色闪烁 goroutine：亮绿/暗绿每 500ms 交替，
+// ctx 取消（状态离开重连期或 app.Context().Done()）后立即停止。
+// 在 iconMu 内二次检查 ctx.Err()，防止已取消的帧晚于静态图标写入。
+func startBlink(ctx context.Context, systray *application.SystemTray) {
+	go func() {
+		ticker := time.NewTicker(blinkInterval)
+		defer ticker.Stop()
+		bright := true
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
+			state.iconMu.Lock()
+			if ctx.Err() == nil {
+				if bright {
+					setTrayIconBoth(systray, assets.ReconnectingIcon(true))
+				} else {
+					setTrayIconBoth(systray, assets.ReconnectingIcon(false))
+				}
+			}
+			state.iconMu.Unlock()
+			bright = !bright
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+}
+
 // refreshStatus 读取 /api/status 并更新菜单状态项文案与连接/断开项可用性。
 // connected 来自 DTO；online 表示后端 HTTP 可达；status 用于区分重连/建链中间态。
 func refreshStatus(base string) (connected bool, online bool) {
@@ -239,6 +412,9 @@ func refreshStatus(base string) (connected bool, online bool) {
 	case online:
 		label = "状态：未连接"
 	}
+
+	// 图标与菜单文案/可用性并行更新：仅图标可随状态变色/闪烁，菜单契约不变。
+	applyTrayIcon(iconForState(status, connected, online, false))
 
 	connectEnabled, disconnectEnabled := menuEnabled(status, connected, online)
 

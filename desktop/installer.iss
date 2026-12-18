@@ -37,7 +37,7 @@ SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=admin
 UninstallDisplayIcon={app}\{#MyAppExeName}
-; SetupIconFile={#ShellSourceDir}\icon.ico  ; 图标由发布流程提供后再取消注释
+SetupIconFile={#ShellSourceDir}\icon.ico
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"

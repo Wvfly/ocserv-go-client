@@ -93,6 +93,86 @@ func hasStrokeNear(img image.Image, nx, ny float64) bool {
 	return false
 }
 
+// TestStatusIconsAreValidPNG 守护三个托盘状态图标：合法 PNG、64x64、
+// 盾牌内部为指定实心色、勾为暖白（16px 下暖白勾比镂空勾在深浅托盘底上都清晰）。
+func TestStatusIconsAreValidPNG(t *testing.T) {
+	cases := []struct {
+		name string
+		data []byte
+		fill color.NRGBA
+	}{
+		{"disconnected", DisconnectedIcon(), color.NRGBA{R: 0xC0, G: 0x39, B: 0x2B, A: 0xff}},
+		{"connected", ConnectedIcon(), color.NRGBA{R: 0x27, G: 0xAE, B: 0x60, A: 0xff}},
+		{"reconnect-bright", ReconnectingIcon(true), color.NRGBA{R: 0x27, G: 0xAE, B: 0x60, A: 0xff}},
+		{"reconnect-dim", ReconnectingIcon(false), color.NRGBA{R: 0x1E, G: 0x84, B: 0x49, A: 0xff}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if len(tc.data) == 0 {
+				t.Fatal("图标数据为空")
+			}
+			img, err := png.Decode(bytes.NewReader(tc.data))
+			if err != nil {
+				t.Fatalf("PNG 解码失败: %v", err)
+			}
+			if got := img.Bounds(); got.Dx() != iconSize || got.Dy() != iconSize {
+				t.Fatalf("尺寸 %v, want %dx%d", got, iconSize, iconSize)
+			}
+			// (0.5,0.75) 在盾牌内部且远离勾：取实心填充色。
+			fill := color.NRGBAModel.Convert(img.At(32, 48)).(color.NRGBA)
+			if fill.R != tc.fill.R || fill.G != tc.fill.G || fill.B != tc.fill.B || fill.A != 0xff {
+				t.Errorf("盾牌填充色 = %v, want %v", fill, tc.fill)
+			}
+			// 中心落在勾上：暖白保证状态色图标在红/绿底上都有高对比。
+			check := color.NRGBAModel.Convert(img.At(32, 32)).(color.NRGBA)
+			if check.R != WarmWhite.R || check.G != WarmWhite.G || check.B != WarmWhite.B {
+				t.Errorf("勾颜色 = %v, want %v", check, WarmWhite)
+			}
+		})
+	}
+}
+
+// TestReconnectingFramesDiffer 证明闪烁的两帧确实是不同颜色，而不是同一张图。
+func TestReconnectingFramesDiffer(t *testing.T) {
+	if bytes.Equal(ReconnectingIcon(true), ReconnectingIcon(false)) {
+		t.Fatal("亮绿与暗绿帧完全相同，闪烁不会生效")
+	}
+}
+
+// TestMenuBarIconIsLauncherBadge 守护 macOS 状态栏图标与启动图标同源：
+// MenuBarIcon 必须是合法 64x64 PNG，字节级等于 RenderBadgePNG(iconSize,
+// InkBlue, WarmWhite)，且不是 TemplateIcon 那种纯黑单色模板图。
+func TestMenuBarIconIsLauncherBadge(t *testing.T) {
+	data := MenuBarIcon()
+	if len(data) == 0 {
+		t.Fatal("MenuBarIcon 数据为空")
+	}
+	img, err := png.Decode(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("PNG 解码失败: %v", err)
+	}
+	if got := img.Bounds(); got.Dx() != iconSize || got.Dy() != iconSize {
+		t.Fatalf("尺寸 %v, want %dx%d", got, iconSize, iconSize)
+	}
+
+	// 与启动图标生成参数完全一致：同尺寸、同底色、同描边色。
+	want := RenderBadgePNG(iconSize, InkBlue, WarmWhite)
+	if !bytes.Equal(data, want) {
+		t.Fatal("MenuBarIcon 与 RenderBadgePNG(iconSize, InkBlue, WarmWhite) 不一致，菜单栏将与启动图标不同源")
+	}
+
+	// 彩色徽章绝不是纯黑模板图，否则 SetIcon 会被系统当遮罩渲染成单色。
+	if bytes.Equal(data, TemplateIcon()) {
+		t.Fatal("MenuBarIcon 与 TemplateIcon 相同，会被系统当遮罩渲染成单色")
+	}
+
+	// (0.5,0.75) 在徽章内部、远离盾牌描边与勾，底色应为 InkBlue。
+	bg := color.NRGBAModel.Convert(img.At(32, 48)).(color.NRGBA)
+	if bg.R != InkBlue.R || bg.G != InkBlue.G || bg.B != InkBlue.B || bg.A != 0xff {
+		t.Errorf("徽章底色 = %v, want %v", bg, InkBlue)
+	}
+}
+
 func TestTemplateIconIsMonochrome(t *testing.T) {
 	img, err := png.Decode(bytes.NewReader(TemplateIcon()))
 	if err != nil {

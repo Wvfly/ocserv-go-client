@@ -147,6 +147,26 @@ func loginErrorNotice(lastError string) string {
 //
 // 注意：RawMessageHandler 是 Options 字段，必须在 application.New 时注册；
 // 这里注册 shell.handleRawMessage 做消息分发，运行时再读取 shell.app / shell.window，
+// dockIconSize 是 macOS Dock 图标的 PNG 边长。Wails macOS 在 application.Run
+// 时把 Options.Icon 交给 setApplicationIconImage: 动态覆盖 Dock 图标（源码
+// application.go:790 → application_darwin.go:279 → NSApp setApplicationIconImage:），
+// 该图标会盖住 Info.plist CFBundleIconFile 指向的 icon.icns。系统按需要缩放，
+// 故用 512px 源图保证 Retina Dock 不糊。
+const dockIconSize = 512
+
+// appIconForOS 返回传给 application.Options.Icon 的图标字节。
+//
+// macOS：必须给与启动图标 icon.icns 同源的彩色墨蓝徽章（RenderBadgePNG），
+// 否则 Wails 运行时会用旧描边盾牌覆盖 Dock 图标，导致 Dock 与程序图标不一致。
+// Windows：保持原 assets.Icon() 不变——Windows 的窗口/托盘图标另有独立路径，
+// 且用户已确认 Windows 端表现正常，不引入回归。
+func appIconForOS(goos string) []byte {
+	if goos == "darwin" {
+		return assets.RenderBadgePNG(dockIconSize, assets.InkBlue, assets.WarmWhite)
+	}
+	return assets.Icon()
+}
+
 // 避免在注册时求值到尚未赋值的字段。
 func newDesktopShell() (*application.App, *desktopShell) {
 	shell := &desktopShell{}
@@ -163,7 +183,7 @@ func newDesktopShell() (*application.App, *desktopShell) {
 	opts := application.Options{
 		Name:        "govpn 桌面端",
 		Description: "ocserv 安全接入客户端桌面壳",
-		Icon:        assets.Icon(),
+		Icon:        appIconForOS(runtime.GOOS),
 		Mac: application.MacOptions{
 			ApplicationShouldTerminateAfterLastWindowClosed: false,
 		},

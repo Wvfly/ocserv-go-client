@@ -50,7 +50,7 @@ type Credentials struct {
 
 	// Theme 是用户本次选中的主题，仅供壳侧写入偏好，不参与连接请求。
 	Theme string `json:"theme,omitempty"`
-	// Remember 是「记住地址与用户名」勾选状态，仅供壳侧偏好持久化。
+	// Remember 是「记住凭据（地址、用户名与密码）」勾选状态，仅供壳侧偏好持久化。
 	Remember bool `json:"remember,omitempty"`
 }
 

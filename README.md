@@ -1,14 +1,15 @@
 # govpn — ocserv / AnyConnect SSL VPN 客户端（Go + uTLS）
 
 [![Go 1.21+](https://img.shields.io/badge/Go-1.21%2B-00ADD8?logo=go)](https://go.dev/)
-[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-lightgrey)](https://github.com/)
+[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey)](https://github.com/)
 [![Build](https://img.shields.io/badge/build-CGO--free-brightgreen)](./Makefile)
 [![Protocol](https://img.shields.io/badge/protocol-ocserv%20%7C%20AnyConnect-blue)](https://www.infradead.org/ocserv/)
 [![License](https://img.shields.io/badge/license-see%20repo-orange)](./OVERVIEW.md)
 
-> 纯 Go 实现的命令行 VPN 客户端，兼容 ocserv（Cisco AnyConnect SSL VPN 协议族），
+> 纯 Go 实现的 VPN 客户端，兼容 ocserv（Cisco AnyConnect SSL VPN 协议族），
 > 在完整连接能力之上集成 [uTLS](https://github.com/refraction-networking/utls) 浏览器指纹伪装，
-> 兼顾「连得上」与「藏得住」。附带内置 Web 管理页，可在线切换路由策略、增删局域网例外。
+> 兼顾「连得上」与「藏得住」。附带内置 Web 管理页，可在线切换路由策略、增删局域网例外、即时改 DNS。
+> 同时提供 **CLI**（Linux / Windows / macOS）与 **桌面 GUI 壳**（Windows / macOS，Wails v3 + 托盘），详见[桌面端封装](#-桌面端-guiwails-v3)。
 
 ---
 
@@ -22,6 +23,9 @@
 - [✨ 核心特性](#-核心特性)
 - [🔨 构建](#-构建)
   - [Windows 交付](#windows-交付)
+  - [macOS 交付](#macos-交付)
+  - [Linux 交付](#linux-交付)
+- [🖥️ 桌面端 GUI（Wails v3）](#-桌面端-guiwails-v3)
 - [🚀 用法与场景配方](#-用法与场景配方)
 - [🎛️ 参数速查](#-参数速查)
 - [🚦 退出码](#-退出码)
@@ -29,6 +33,7 @@
   - [五种模式对比](#五种模式对比)
   - [策略选择决策树](#策略选择决策树)
   - [局域网例外（LAN Excludes）](#局域网例外lan-excludes)
+  - [自定义 DNS 与回退（连接保持）](#自定义-dns-与回退连接保持)
   - [切换语义与保底路由保护](#切换语义与保底路由保护)
   - [不可逾越的红线](#不可逾越的红线)
 - [🖥️ 内置 Web 管理页](#-内置-web-管理页)
@@ -66,6 +71,7 @@ sudo ./govpn disconnect
 > [!TIP]
 > 第一次真机接入建议先用默认 `tunnel_only`（低风险），确认内网/SSH 正常后再尝试全局类策略。
 > 全局类策略会接管默认路由，页面有二次确认，**务必在物理控制台旁操作**。
+> 不想用命令行：Windows/macOS 可直接跑[桌面 GUI 壳](#-桌面端-guiwails-v3)，图形化登录 + 托盘控制。
 
 ---
 
@@ -142,7 +148,7 @@ sequenceDiagram
 ```text
 ocserv-go-client/
 ├── main.go                 # 程序入口
-├── Makefile                # build / cross-build / test / vet / package-windows / package-macos
+├── Makefile                # build / cross-build / test / vet / package-windows / package-macos / package-linux
 ├── auth/                   # ocserv 两阶段表单认证（含 MFA challenge 预留）
 ├── cstp/                   # CSTP 控制通道与 STF 帧封装
 ├── tlsutil/                # uTLS 指纹 profile（chrome / firefox）
@@ -151,18 +157,24 @@ ocserv-go-client/
 ├── platform/               # 平台抽象：TUN / 路由 / DNS
 │                           #   Linux = netlink 主表默认路由方案
 │                           #   Windows = wintun.dll + netsh
+│                           #   macOS = utun + /sbin/route + networksetup
 ├── policy/                 # 路由策略（5 种 mode）+ LAN 例外增删
 ├── session/                # 连接生命周期编排、Web Controller 实现
+├── reconnect/              # 异常断线自动重连（指数退避 + 最大次数）
 ├── daemon/                 # 后台守护（Unix setsid / Windows DETACHED）
+├── credctl/ dnsctl/        # 提权凭据 IPC / DNS 即时控制通道
+├── ui/                     # 桌面壳后端托管：连接控制 / 主题 / 标记文件
 ├── web/                    # go:embed 内嵌单页 + REST API
 ├── state/                  # 连接状态持久化
 ├── diagnostics/            # JSONL 诊断快照（断网自愈依据）
 ├── processalive/           # 进程存活四态判定（EPERM 按存活处理）
 ├── disconnectsignal/       # 优雅断开信号通道
 ├── config/ model/ logger/  # 配置 / DTO / 分级日志
-├── cmd/                    # cobra 子命令定义
+├── cmd/                    # cobra 子命令定义（含 ui-daemon）
+├── desktop/                # 独立 module：Wails v3 桌面壳（托盘 + 登录 + 提权）
+│                           #   go 1.26 + Wails v3.1.0；含老系统 legacy 构建脚本
 ├── scripts/  dist/         # 辅助脚本 / 发布包
-└── README.md  README-Windows.txt  OVERVIEW.md
+└── README.md  README-Windows.txt  README-macOS.txt  README-Linux.txt  OVERVIEW.md
 ```
 
 ---
@@ -178,8 +190,10 @@ ocserv-go-client/
 | 🏠 **局域网例外** | Web 页增删 LAN 例外，自动走物理网关 GW，保护内网与 SSH；切换保底路由不误删 |
 | 🌐 **自定义 DNS + 回退** | Web 页/CLI 即时改生效 DNS（连接不中断）；一键回退服务端 DNS 或系统原始 DNS；非法项过滤、原始值落盘记账，断点重连自动保持 |
 | 🖥️ **内置 Web 管理页** | 单文件内嵌（go:embed），零外部资源；状态监控、流量/延迟曲线、策略切换、路由增删、DNS 即时配置 |
+| 🔁 **自动重连** | 异常断线自动重连（完整重连 + 重新认证），指数退避 + 最大次数；用户主动断开不重连，默认开启可关 |
 | 🛡️ **断网自愈** | 诊断快照 + 崩溃残留清理 + `rescue` 一键回滚，绝不误删用户默认路由 |
-| 🔧 **平台抽象** | TUN/路由/DNS 全部经 platform 层；Linux 完整实现（主表方案），Windows 完整实现（wintun） |
+| 🪟 **桌面 GUI 壳** | Windows/macOS 桌面端（Wails v3 + 系统托盘），登录页收集凭据、提权后端常驻、连接成功才切状态页；托盘图标随连接状态变色 |
+| 🔧 **平台抽象** | TUN/路由/DNS 全部经 platform 层；Linux（netlink 主表）、Windows（wintun）、macOS（utun）三端完整实现 |
 
 ---
 
@@ -239,7 +253,44 @@ sudo ./govpn connect -s vpn.example.com -u alice --password-stdin --fingerprint 
 > 按芯片选包：`uname -m` 为 `x86_64` 用 amd64 版、`arm64` 用 Apple Silicon 版。
 > 非 root 运行退出码 `3`。macOS 无 `/run`，运行时目录自动指向 `/var/run/govpn/`（可用 `GOVPN_STATE_PATH` 覆盖）。
 > global 类策略与 Windows 同为降级模式（需重连完整生效）。随包 `README-macOS.txt` 含权限/路由/DNS/排障说明。
-> 本期未在 macOS 真机做端到端验证（仅交叉编译 + 纯函数单测 + 代码审查），首次真机使用请按说明逐步确认。
+> 桌面壳另有兼容 macOS 10.13.6 的 legacy 构建（Go 1.22.5 + purego，见[桌面端封装](#-桌面端-guiwails-v3)）。
+
+### Linux 交付
+
+Linux 为 **CLI 静态单二进制**（`CGO_ENABLED=0`，无 GTK/WebKit 依赖），适合 CentOS 7 等老系统：
+
+```bash
+make cross-build                         # 产出 build/govpn-linux-amd64
+make package-linux                       # 产出 dist/govpn-linux-amd64.zip（含 govpn + README-Linux.txt）
+
+# 运行：需 root 或 CAP_NET_ADMIN
+sudo ./govpn connect -s vpn.example.com -u alice --password-stdin --fingerprint chrome -D
+```
+
+> [!IMPORTANT]
+> Linux 桌面壳能编译但运行依赖 `libwebkitgtk-6.0.so.4` + GTK，不作为通用包交付；Linux 统一用 CLI。
+> 连接需 root；状态/日志在 `/run/govpn/`。随包 `README-Linux.txt` 含路由顺序、rp_filter、DNS 与 `rescue` 急救说明。
+
+---
+
+## 🖥️ 桌面端 GUI（Wails v3）
+
+Windows / macOS 提供独立桌面壳（`desktop/` 独立 module，Go 1.26 + Wails v3.1.0），**本期未签名**。架构为「普通权限 GUI 壳 + 提权常驻后端」：
+
+```text
+用户 → govpn-desktop 壳（普通权限）
+       ├─ 提权拉起 govpn ui-daemon（管理员/root，127.0.0.1:8300）
+       ├─ HTTP REST 控制连接/断开/状态/DNS
+       └─ 本地凭据 IPC 一次性传密码（不落地、不进 HTTP body）
+```
+
+- **体验**：打开先显示登录页（含 CLI 高级参数）；连接成功后才切到状态页；系统托盘支持连接/断开/管理页/退出，图标随状态变色（未连接红、已连接绿、重连闪烁绿）。四套主题（默认 `ink_blue`）。
+- **Windows 免闪窗**：壳优先用 GUI 子系统的 `govpn-ui.exe` 作提权后端，UAC 后不再有终端窗口闪过；交付包含 `govpn.exe` + `govpn-ui.exe` + `govpn-desktop.exe` + 签名 `wintun.dll`。
+- **macOS 老系统**：`desktop/scripts/build-macos-legacy.sh` 用 Go 1.22.5 + purego 产出兼容 10.13.6 的 legacy 包（`dist/govpn-desktop-legacy-macos-amd64.zip`，minos=10.13.0）；常规包面向新系统。
+- **构建**：见 [`desktop/README.md`](./desktop/README.md)（前置 Wails v3 CLI、WebView2 Runtime 等）；后端 `govpn ui-daemon` 由主 module 提供。
+
+> [!NOTE]
+> 桌面壳不引入第二套连接逻辑，全部业务复用 `ui-daemon`（即主 module 的连接/Web/DNS/重连栈）。CLI 与 GUI 行为一致。
 
 ---
 
@@ -653,9 +704,11 @@ govpn connect -s vpn.example.com -u alice --password-stdin --no-auto-reconnect
 
 | 平台 | 状态 | 路由实现 |
 | --- | --- | --- |
-| Linux | ✅ 完整实现与验收目标 | TUN + netlink **主表默认路由方案**（服务端/32 + LAN 例外走物理网关，最后 `default dev govpn0 metric 50`） |
-| Windows | ✅ 完整实现（管理员权限 + 官方签名 wintun.dll） | wintun TUN + netsh，global 类降级为主表默认路由 + 例外 |
-| macOS | ✅ 完整实现（sudo 权限，单二进制） | water utun + `/sbin/route` + `networksetup`；global 类降级为主表默认路由 + 例外（与 Windows 同语义），Intel/Apple Silicon 双架构 |
+| Linux | ✅ 完整实现与验收目标（CLI） | TUN + netlink **主表默认路由方案**（服务端/32 + LAN 例外走物理网关，最后 `default dev govpn0 metric 50`） |
+| Windows | ✅ 完整实现（CLI + 桌面 GUI，管理员权限 + 官方签名 wintun.dll） | wintun TUN + netsh，global 类降级为主表默认路由 + 例外 |
+| macOS | ✅ 完整实现（CLI + 桌面 GUI，sudo 权限） | water utun + `/sbin/route` + `networksetup`；global 类降级为主表默认路由 + 例外（与 Windows 同语义），Intel/Apple Silicon 双架构；桌面壳另有 10.13.6 legacy 构建 |
+
+桌面端能力见[桌面端封装](#-桌面端-guiwails-v3)；各平台 CLI 运行须知见对应 `README-*.txt`。
 
 ---
 
@@ -682,4 +735,4 @@ govpn connect -s vpn.example.com -u alice --password-stdin --no-auto-reconnect
 
 ---
 
-**相关文档**：[Windows 运行须知](./README-Windows.txt) · [项目概览](./OVERVIEW.md) · [构建脚本](./Makefile)
+**相关文档**：[Windows 运行须知](./README-Windows.txt) · [macOS 运行须知](./README-macOS.txt) · [Linux 运行须知](./README-Linux.txt) · [桌面端封装](./desktop/README.md) · [项目概览](./OVERVIEW.md) · [构建脚本](./Makefile)

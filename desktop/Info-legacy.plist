@@ -19,6 +19,11 @@
 	<string>APPL</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>10.13</string>
+	<!-- Retina 清晰度：显式声明高分屏支持，避免落入 magnified mode（1x 位图被插值放大导致整体发虚）。10.13 上同样需要。 -->
+	<key>NSHighResolutionCapable</key>
+	<string>true</string>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
 	<!-- 设计裁决 Q4=否：保留 Dock 图标（不启用 dockless 后台模式）；关闭窗口只隐藏，退出请用托盘菜单。 -->
 </dict>
 </plist>

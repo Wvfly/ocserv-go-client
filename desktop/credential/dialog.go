@@ -30,6 +30,11 @@ const (
 	// LoginErrorEvent 是 Go 侧失败提示事件名；内嵌登录页通过官方 shim
 	// window.wails.Events.On 接收，事件对象的 data 字段即提示文案。
 	LoginErrorEvent = "govpn:login-error"
+	// inputTextCorrectionAttrs 关闭 WebView 输入法对文本类输入框的自动改写。
+	// macOS WKWebView 默认开启首字母大写/自动更正/拼写检查，会把服务端地址、
+	// 用户名、证书路径等改写得面目全非；Windows WebView2 默认关闭这三项，故需
+	// 显式声明以对齐两端行为。autocomplete 的语义值在各 input 上单独保留。
+	inputTextCorrectionAttrs = ` autocapitalize="off" autocorrect="off" spellcheck="false"`
 )
 
 // LoginErrorJS 返回一段自执行 JS：把失败原因写入登录卡片内嵌提示条并令其显示。
@@ -669,9 +674,9 @@ func renderDialogHTMLWithWindow(prefs localPrefs, windowKind string) string {
 		themeDot(themeSage, theme) + themeDot(themeCharcoal, theme) + `</div>
   </div>
   <form id="credForm" onsubmit="return false">
-    <label class="field"><span class="label">服务端地址</span><input id="server" type="text" autocomplete="off" value="` + html.EscapeString(prefs.Server) + `"></label>
-    <label class="field"><span class="label">用户名</span><input id="username" type="text" autocomplete="username" value="` + html.EscapeString(prefs.Username) + `"></label>
-    <label class="field"><span class="label">密码</span><input id="password" type="password" autocomplete="current-password"></label>
+    <label class="field"><span class="label">服务端地址</span><input id="server" type="text" autocomplete="off"` + inputTextCorrectionAttrs + ` value="` + html.EscapeString(prefs.Server) + `"></label>
+    <label class="field"><span class="label">用户名</span><input id="username" type="text" autocomplete="username"` + inputTextCorrectionAttrs + ` value="` + html.EscapeString(prefs.Username) + `"></label>
+    <label class="field"><span class="label">密码</span><input id="password" type="password" autocomplete="current-password"` + inputTextCorrectionAttrs + `></label>
     <div id="loginError" class="login-error" hidden></div>
     <label class="check"><input id="remember" type="checkbox"` + checkedAttr(prefs.Server != "" || prefs.Username != "") + `><span>记住地址与用户名</span></label>
 
@@ -686,7 +691,7 @@ func renderDialogHTMLWithWindow(prefs localPrefs, windowKind string) string {
           <option value="chrome"` + selected("chrome", prefs.Fingerprint) + `>Chrome</option>
           <option value="firefox"` + selected("firefox", prefs.Fingerprint) + `>Firefox</option>
         </select></label>
-        <label class="field full"><span class="label">User-Agent</span><input id="userAgent" type="text" value="` + html.EscapeString(prefs.UserAgent) + `" placeholder="留空使用默认值"></label>
+        <label class="field full"><span class="label">User-Agent</span><input id="userAgent" type="text"` + inputTextCorrectionAttrs + ` value="` + html.EscapeString(prefs.UserAgent) + `" placeholder="留空使用默认值"></label>
         <label class="field full"><span class="label">路由模式</span><select id="routeMode">
           <option value="tunnel_only"` + selected("tunnel_only", prefs.RouteMode) + `>仅隧道</option>
           <option value="global"` + selected("global", prefs.RouteMode) + `>全局代理</option>
@@ -694,17 +699,17 @@ func renderDialogHTMLWithWindow(prefs localPrefs, windowKind string) string {
           <option value="global_exclude_custom"` + selected("global_exclude_custom", prefs.RouteMode) + `>全局排除自定义</option>
           <option value="custom"` + selected("custom", prefs.RouteMode) + `>自定义</option>
         </select></label>
-        <label class="field"><span class="label">MTU</span><input id="mtu" type="number" min="0" value="` + intAttr(prefs.MTU) + `" placeholder="默认"></label>
+        <label class="field"><span class="label">MTU</span><input id="mtu" type="number" min="0"` + inputTextCorrectionAttrs + ` value="` + intAttr(prefs.MTU) + `" placeholder="默认"></label>
         <label class="check"><input id="dtls" type="checkbox"` + checkedAttr(prefs.DTLS) + `><span>启用 DTLS</span></label>
-        <label class="field full"><span class="label">客户端证书</span><input id="certFile" type="text" value="` + html.EscapeString(prefs.CertFile) + `" placeholder="证书文件路径"></label>
-        <label class="field full"><span class="label">私钥</span><input id="keyFile" type="text" value="` + html.EscapeString(prefs.KeyFile) + `" placeholder="私钥文件路径"></label>
-        <label class="field full"><span class="label">CA 证书</span><input id="caFile" type="text" value="` + html.EscapeString(prefs.CAFile) + `" placeholder="CA 文件路径"></label>
+        <label class="field full"><span class="label">客户端证书</span><input id="certFile" type="text"` + inputTextCorrectionAttrs + ` value="` + html.EscapeString(prefs.CertFile) + `" placeholder="证书文件路径"></label>
+        <label class="field full"><span class="label">私钥</span><input id="keyFile" type="text"` + inputTextCorrectionAttrs + ` value="` + html.EscapeString(prefs.KeyFile) + `" placeholder="私钥文件路径"></label>
+        <label class="field full"><span class="label">CA 证书</span><input id="caFile" type="text"` + inputTextCorrectionAttrs + ` value="` + html.EscapeString(prefs.CAFile) + `" placeholder="CA 文件路径"></label>
         <label class="check"><input id="insecure" type="checkbox"` + checkedAttr(prefs.Insecure) + `><span>跳过证书校验</span></label>
         <label class="check"><input id="noAutoReconnect" type="checkbox"` + checkedAttr(prefs.NoAutoReconnect) + `><span>关闭自动重连</span></label>
-        <label class="field"><span class="label">初次重连退避（秒）</span><input id="reconnectInitialBackoff" type="number" min="0" value="` + intAttr(prefs.ReconnectInitialBackoff) + `"></label>
-        <label class="field"><span class="label">最大重连退避（秒）</span><input id="reconnectMaxBackoff" type="number" min="0" value="` + intAttr(prefs.ReconnectMaxBackoff) + `"></label>
-        <label class="field"><span class="label">最大重连次数</span><input id="reconnectMaxAttempts" type="number" min="0" value="` + intAttr(prefs.ReconnectMaxAttempts) + `"></label>
-        <label class="field full"><span class="label">自定义 DNS</span><input id="dns" type="text" value="` + html.EscapeString(strings.Join(prefs.DNS, ", ")) + `" placeholder="多个地址用逗号分隔"></label>
+        <label class="field"><span class="label">初次重连退避（秒）</span><input id="reconnectInitialBackoff" type="number" min="0"` + inputTextCorrectionAttrs + ` value="` + intAttr(prefs.ReconnectInitialBackoff) + `"></label>
+        <label class="field"><span class="label">最大重连退避（秒）</span><input id="reconnectMaxBackoff" type="number" min="0"` + inputTextCorrectionAttrs + ` value="` + intAttr(prefs.ReconnectMaxBackoff) + `"></label>
+        <label class="field"><span class="label">最大重连次数</span><input id="reconnectMaxAttempts" type="number" min="0"` + inputTextCorrectionAttrs + ` value="` + intAttr(prefs.ReconnectMaxAttempts) + `"></label>
+        <label class="field full"><span class="label">自定义 DNS</span><input id="dns" type="text"` + inputTextCorrectionAttrs + ` value="` + html.EscapeString(strings.Join(prefs.DNS, ", ")) + `" placeholder="多个地址用逗号分隔"></label>
       </div>
       <div class="hint">证书路径与 DNS 仅在本机使用；密码不写入任何磁盘文件。</div>
     </details>

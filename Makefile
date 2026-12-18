@@ -6,7 +6,7 @@ BUILDDIR ?= build
 LDFLAGS  ?= -s -w
 GO       ?= go
 
-.PHONY: all build build-windows cross-build package-windows package-macos test vet clean
+.PHONY: all build build-windows cross-build package-windows package-macos package-linux test vet clean
 
 all: build
 
@@ -37,6 +37,11 @@ package-windows:
 ##                产物：dist/govpn-macos-amd64.zip、dist/govpn-macos-arm64.zip
 package-macos:
 	bash scripts/package-macos.sh
+
+## package-linux: 打包 Linux amd64 静态二进制 + 运行说明为 zip（需先执行 make cross-build）
+##                产物：dist/govpn-linux-amd64.zip
+package-linux:
+	bash scripts/package-linux.sh
 
 ## test: 运行全部单元测试（含 race 检测）
 test:

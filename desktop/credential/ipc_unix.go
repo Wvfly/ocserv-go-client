@@ -7,23 +7,38 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
 
-const (
-	defaultStateDir = "/run/govpn"
-	socketName      = "govpn-cred.sock"
-)
+const socketName = "govpn-cred.sock"
+
+// defaultStateDirForOS 返回各平台的默认 state 目录。
+// macOS 没有 /run 目录（后端 platform/darwin.go 的 init 也把
+// GOVPN_STATE_PATH 指向 /var/run/govpn），因此 darwin 必须用 /var/run/govpn，
+// 否则 GUI 去 /run/govpn 连 socket 会 no such file。其它 Unix 保持 /run/govpn。
+func defaultStateDirForOS(goos string) string {
+	if goos == "darwin" {
+		return "/var/run/govpn"
+	}
+	return "/run/govpn"
+}
 
 // credentialSocketPath 与主模块 credctl.SocketPath 一致：
-// 默认 /run/govpn/govpn-cred.sock，可用 GOVPN_STATE_PATH 推导目录。
+// 默认 <平台state目录>/govpn-cred.sock，可用 GOVPN_STATE_PATH 推导目录。
 func credentialSocketPath() string {
-	dir := defaultStateDir
+	dir := defaultStateDirForOS(runtime.GOOS)
 	if override := strings.TrimSpace(os.Getenv("GOVPN_STATE_PATH")); override != "" {
 		dir = filepath.Dir(override)
 	}
 	return filepath.Join(dir, socketName)
+}
+
+// StatePath 返回 GUI 侧推导出的 state.json 路径，与 credentialSocketPath 同源。
+// 提权链路据此显式注入 GOVPN_STATE_PATH，保证后端 socket 目录与 GUI 完全一致。
+func StatePath() string {
+	return filepath.Join(filepath.Dir(credentialSocketPath()), "state.json")
 }
 
 // sendCredentialPlatform 通过 Unix socket 写一帧凭据并等待 ACK。

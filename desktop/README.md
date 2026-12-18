@@ -131,6 +131,39 @@ CLI 调试可以显式指向 CUI 的 `govpn.exe`（例如 `govpn.exe ui-daemon` 
 - **macOS Gatekeeper**：若提示“无法打开，因为来自身份不明的开发者”，可执行
   `xattr -d com.apple.quarantine <app>` 后重新打开，或在访达中**右键 → 打开**并确认。
 
+## macOS 10.13 老系统兼容版
+
+**适用范围：Intel 芯片（amd64）、macOS 10.13.x 的 Mac。Apple Silicon（M1/M2/M3）无法运行 10.13，不支持本兼容版。**
+
+常规 macOS 构建用的是 Go 1.26 + Wails v3.1.0，在 10.13 上会直接报两类错误：
+
+1. `built for Mac OS X 12.0` —— Go 1.25+ 链接器把 Mach-O 的 `LC_BUILD_VERSION.minos` 硬编码为 12.0；
+2. `dyld: Symbol not found: _SecTrustCopyCertificateChain` —— Go 1.25+ 标准库 `crypto/x509` 引用了 10.15 才有的符号。
+
+因此单独提供一条构建路线：**Go 1.22.5（minos=10.13.0，且不含该符号）+ purego 无 cgo 交叉编译 Wails v3 桌面壳**。在 Windows（Git Bash）上即可完成，无需 macOS 主机。它只影响老系统兼容产物，**不改变** Windows 桌面壳、CLI 以及桌面模块默认的 `go.mod` 依赖版本，也不改动任何 `.go` 业务源码。
+
+构建步骤：
+
+```bash
+# 默认使用 D:/Program Files/Go/bin/go.exe（Go 1.22.5）；
+# 其他机器可用 GO_LEGACY=/path/to/go1.22.5/bin/go 指定。
+bash desktop/scripts/build-macos-legacy.sh
+```
+
+脚本会：复制桌面源码和 Wails v3.1.0 到临时目录 → 应用 `desktop/patches/` 下两处补丁（`rand.Text()` / `slog.DiscardHandler` 这两个 Go 1.24+ API 降级到 Go 1.22 可用）→ 降级临时 `go.mod`（**仅 patch 两个 `.go` 文件不够**：Wails v3.1.0 的 `go.mod` 声明 `go 1.26.0` + `toolchain go1.26.10`，且 purego / x/sys / x/term / x/tools / x/mod / x/net / x/text 都要求 go≥1.25，必须一并降到 1.22 兼容版本，否则 Go 1.22.5 报 `module ... requires go >= 1.26.0`）→ 交叉编译 → Python 解析 Mach-O 自检 `minos=10.13.0` 且无 `SecTrustCopyCertificateChain` 符号 → 用 `desktop/Info-legacy.plist`（`LSMinimumSystemVersion=10.13`）组装 `desktop/dist/govpn-desktop-legacy.app`（内含 `Contents/MacOS/govpn-desktop` 与提权后端 `Contents/MacOS/govpn`）→ 生成 `desktop/dist/govpn-desktop-legacy-macos-amd64.zip` 一份（同时在仓库根 `dist/` 留一份发布副本）。脚本幂等，重复执行会先清理旧产物；排查构建失败时可用 `CLEAN_WORKDIR=0` 保留临时源码副本。
+
+提权后端来源按优先级：`DAEMON_BIN` 指定路径 → `build/govpn-darwin-amd64` → 从 `dist/govpn-macos-amd64.zip` 解出 `govpn`；三者都没有时脚本会明确提示，产出不含后端的 `.app`（可运行时用 `GOVPN_DAEMON_EXE` 指定）。
+
+首次运行同样未签名，需去隔离：
+
+```bash
+xattr -d com.apple.quarantine /path/to/govpn-desktop-legacy.app
+```
+
+或在访达中**右键 → 打开**并确认。连接时系统会弹管理员账号密码框（`osascript ... with administrator privileges`），属预期行为。
+
+限制：**仅 amd64 单架构，Apple Silicon 不支持 10.13**；`Info-legacy.plist` 只把最低系统版本标成 10.13，不再往回支持 10.12 及以下。zip 内附 `README-legacy.txt` 说明提权、隔离属性与架构限制。
+
 ## 安全说明与凭据纪律
 
 - **两个独立凭据，不要混淆**（提权密码用于启动 daemon，VPN 连接密码用于每次连接，二者完全独立）：

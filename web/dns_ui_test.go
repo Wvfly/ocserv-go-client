@@ -76,10 +76,11 @@ func TestDNSUIWiring(t *testing.T) {
 	}
 
 	// resetDNS 必须有确认提示，避免误恢复系统 DNS。
+	// 用 uiConfirm 而非 window.confirm：WKWebView 不实现原生 JS 面板，会挂起/失效。
 	resetFn := mustExtractFuncBody(t, html,
 		regexp.MustCompile(`function\s+resetDNS\s*\(\s*\)\s*\{`), "resetDNS")
-	if !strings.Contains(resetFn, "window.confirm(") {
-		t.Error("resetDNS() 缺少二次确认")
+	if !strings.Contains(resetFn, "uiConfirm(") {
+		t.Error("resetDNS() 缺少二次确认（应为自定义弹窗 uiConfirm）")
 	}
 
 	// 事件绑定，防止函数定义了却没有挂到按钮上。

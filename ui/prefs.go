@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/govpn/ocserv-go-client/config"
@@ -41,8 +42,15 @@ func DefaultPrefs() Prefs {
 	}
 }
 
-// configDir 返回 <UserConfigDir>/govpn，失败时返回空串。
+// configDir 返回用户态配置目录。
+//
+// 桌面壳经 osascript 提权时，root 进程的 os.UserConfigDir() 指向 root 家目录，
+// 与 GUI 普通用户的路径不一致。提权链路显式注入 GOVPN_UI_CONFIG_DIR 时优先使用
+// 该绝对路径；没有该变量时保持原有的 <UserConfigDir>/govpn 逻辑不变。
 func configDir() string {
+	if override := strings.TrimSpace(os.Getenv("GOVPN_UI_CONFIG_DIR")); override != "" {
+		return filepath.Clean(override)
+	}
 	if userConfigDir == nil {
 		return ""
 	}
@@ -165,5 +173,29 @@ func writeAtomic0600(path string, data []byte) error {
 		return fmt.Errorf("提交文件 %s 失败: %w", path, err)
 	}
 	ok = true
+	// 提权后端以 root 写入用户态文件；若桌面壳注入了原用户 uid/gid，写成功后
+	// chown 回原用户，避免 0600 的 root 文件让 GUI 读不到。失败只忽略，绝不
+	// 因为 chown 问题阻断 marker/prefs 落盘。
+	chownToOwner(path)
 	return nil
+}
+
+// ownerUIDGIDFromEnv 解析提权链路注入的原用户 uid/gid。
+// 任一变量缺失、非法或为负数都返回 ok=false，调用方必须保持原有行为。
+func ownerUIDGIDFromEnv() (int, int, bool) {
+	uid, uidErr := strconv.Atoi(strings.TrimSpace(os.Getenv("GOVPN_UI_OWNER_UID")))
+	gid, gidErr := strconv.Atoi(strings.TrimSpace(os.Getenv("GOVPN_UI_OWNER_GID")))
+	if uidErr != nil || gidErr != nil || uid < 0 || gid < 0 {
+		return 0, 0, false
+	}
+	return uid, gid, true
+}
+
+// chownToOwner 在环境变量有效时把 path 的所有权交还原用户；失败静默忽略。
+func chownToOwner(path string) {
+	uid, gid, ok := ownerUIDGIDFromEnv()
+	if !ok {
+		return
+	}
+	_ = os.Chown(path, uid, gid)
 }

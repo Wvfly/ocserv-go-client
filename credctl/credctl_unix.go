@@ -79,6 +79,12 @@ func servePlatform(pid int, onCredential func(CredentialPayload)) (func(), error
 		return nil, fmt.Errorf("credctl: 创建凭据 socket 失败: %w", err)
 	}
 	_ = os.Chmod(path, 0o600) // 不受 umask 影响，显式收紧到仅当前用户可访问
+	// 提权后端以 root 创建 socket，GUI 普通用户默认无权连接；若桌面壳注入了
+	// 原用户 uid/gid，则把 socket chown 回原用户，保持 0600 的严格权限不变。
+	// 无变量或 chown 失败都不阻断监听建立。
+	if uid, gid, ok := ownerUIDGIDFromEnv(); ok {
+		_ = os.Chown(path, uid, gid)
+	}
 	active[path] = true
 
 	var once sync.Once

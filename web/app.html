@@ -263,6 +263,47 @@
   .toast-dot{width:7px;height:7px;border-radius:50%;background:var(--accent);flex:0 0 auto}
   #toast.err .toast-dot{background:var(--danger)}
 
+  /* ---------- 自定义 modal：替代原生 confirm/prompt ----------
+     WKWebView（macOS 桌面壳）未实现 JS 面板 UIDelegate 时，window.confirm/prompt
+     会挂起或静默失败，导致策略切换等交互失效。这里用页面内弹窗统一所有宿主。
+     z-index 取 99999，避免被 WebView 注入的原生悬浮条遮挡。 */
+  #modalRoot{
+    /* 显式四边定位：macOS 10.13 的 WKWebView(Safari 11) 不支持 inset 简写(Safari 14.1+)，
+       只用 inset:0 会让遮罩塌缩、按钮点不到 → 全局策略确认弹窗的 Promise 永不 resolve。 */
+    position:fixed;top:0;right:0;bottom:0;left:0;z-index:99999;display:none;
+    align-items:center;justify-content:center;
+    background:rgba(41,37,36,.38);padding:20px
+  }
+  #modalRoot.open{display:flex}
+  .modal-card{
+    width:100%;max-width:420px;background:var(--panel);
+    border:1px solid var(--border);border-radius:var(--radius);
+    box-shadow:0 18px 48px rgba(41,37,36,.22);
+    padding:22px 24px 18px;animation:govpnModalIn .16s ease-out
+  }
+  @keyframes govpnModalIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}
+  .modal-title{display:flex;align-items:center;font-size:15px;font-weight:650;margin-bottom:10px}
+  .modal-title .mdot{width:9px;height:9px;border-radius:50%;background:var(--accent);flex:0 0 auto;margin-right:10px}
+  .modal-card.danger .modal-title .mdot{background:var(--danger)}
+  .modal-msg{font-size:13px;line-height:1.65;color:var(--muted);white-space:pre-wrap;word-break:break-word}
+  .modal-input{
+    width:100%;margin-top:14px;padding:9px 12px;font-size:13px;
+    border:1px solid var(--border);border-radius:var(--radius-sm);
+    background:var(--surface);color:var(--text);outline:none
+  }
+  .modal-input:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-ring)}
+  .modal-actions{display:flex;justify-content:flex-end;margin-top:20px}
+  .modal-actions .modal-btn + .modal-btn{margin-left:10px}
+  .modal-btn{
+    min-width:76px;padding:8px 16px;font-size:13px;font-weight:550;cursor:pointer;
+    border:1px solid var(--border);border-radius:var(--radius-sm);
+    background:var(--surface);color:var(--text);transition:border-color .15s,background .15s
+  }
+  .modal-btn:hover{border-color:var(--accent)}
+  .modal-btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .modal-btn.primary:hover{filter:brightness(1.08)}
+  .modal-card.danger .modal-btn.primary{background:var(--danger);border-color:var(--danger)}
+
   footer{display:flex;justify-content:space-between;color:var(--faint);font-size:11.5px;
     margin-top:6px;padding-top:14px;border-top:1px solid var(--border)}
 
@@ -459,6 +500,19 @@
 
 <div id="toast"><span class="toast-dot"></span><span id="toastText"></span></div>
 
+<!-- 自定义确认/输入弹窗：替代原生 confirm/prompt，兼容 WKWebView 等不实现 JS 面板的宿主 -->
+<div id="modalRoot" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+  <div class="modal-card" id="modalCard">
+    <div class="modal-title" id="modalTitle"><span class="mdot"></span><span id="modalTitleText"></span></div>
+    <div class="modal-msg" id="modalMsg"></div>
+    <input class="modal-input" id="modalInput" type="text" hidden>
+    <div class="modal-actions">
+      <button class="modal-btn" id="modalCancel" type="button">取消</button>
+      <button class="modal-btn primary" id="modalOk" type="button">确定</button>
+    </div>
+  </div>
+</div>
+
 <script>
 (function(){
   "use strict";
@@ -537,6 +591,66 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(()=>{ t.className=""; }, 2600);
   }
+
+  // ---- 自定义弹窗：替代 window.confirm/prompt ----
+  // 背景：macOS 桌面壳的 WKWebView 未实现 JS 面板 UIDelegate，原生 confirm/prompt
+  // 会挂起或静默返回，导致策略切换/DNS/LAN/token 交互失效。用页面内弹窗统一宿主。
+  let modalResolve = null;   // 当前弹窗的 Promise resolve；非空表示已有弹窗在显示
+  let modalTimer = null;     // 兜底超时：即使某宿主把弹窗渲染异常也不会永久挂起策略切换
+  function closeModal(value){
+    const root = $("modalRoot");
+    if(!root.classList.contains("open")) return;
+    root.classList.remove("open");
+    if(modalTimer){ clearTimeout(modalTimer); modalTimer = null; }
+    $("modalInput").hidden = true;
+    document.removeEventListener("keydown", modalKeyHandler, true);
+    const done = modalResolve;
+    modalResolve = null;
+    if(done) done(value);
+  }
+  function modalKeyHandler(e){
+    if(e.key === "Escape"){ e.preventDefault(); closeModal(null); return; }
+    if(e.key === "Enter"){
+      e.preventDefault();
+      if(!$("modalInput").hidden){ closeModal($("modalInput").value); }
+      else { closeModal(true); }
+    }
+  }
+  // opts: {danger:boolean, prompt:boolean, defaultValue:string, okText:string}
+  function showModal(message, opts){
+    opts = opts || {};
+    // 已有弹窗未关闭：直接以取消结果兑现旧的，避免两个弹窗叠加与 Promise 悬挂。
+    if(modalResolve){ const prev = modalResolve; modalResolve = null; prev(null); }
+    const root = $("modalRoot"), card = $("modalCard");
+    card.className = "modal-card" + (opts.danger ? " danger" : "");
+    $("modalTitleText").textContent = opts.prompt ? "需要输入" : (opts.danger ? "请确认操作" : "请确认");
+    $("modalMsg").textContent = String(message == null ? "" : message);
+    const input = $("modalInput");
+    if(opts.prompt){
+      input.hidden = false;
+      input.value = opts.defaultValue || "";
+      input.placeholder = opts.placeholder || "";
+    } else {
+      input.hidden = true;
+      input.value = "";
+    }
+    $("modalOk").textContent = opts.okText || "确定";
+    root.classList.add("open");
+    document.addEventListener("keydown", modalKeyHandler, true);
+    return new Promise(resolve=>{
+      modalResolve = resolve;
+      // 兜底：8 秒内无人确认则按取消处理，避免弹窗不可见时策略切换永久卡死。
+      modalTimer = setTimeout(()=>closeModal(null), 8000);
+      if(opts.prompt){ setTimeout(()=>input.focus(), 0); }
+      else { setTimeout(()=>$("modalOk").focus(), 0); }
+    });
+  }
+  function uiConfirm(message, opts){ return showModal(message, opts); }
+  function uiPrompt(message, opts){
+    const o = Object.assign({}, opts || {}, {prompt:true});
+    return showModal(message, o);
+  }
+  // 弹窗按钮在脚本末尾绑定（DOM 已就绪时）
 
   // 同源相对路径；统一解析 {code,data,message}。
   async function api(path, opts){
@@ -673,13 +787,14 @@
   function renderLogin(){
     if(loginShown) return;
     loginShown = true;
-    const input = window.prompt("需要 Web 管理 token");
-    if(input === null){ toast("未授权：请配置 token 后刷新页面", true); loginShown = false; return; }
-    authToken = input.trim();
-    loginShown = false;
-    api("/api/login", {method:"POST", body:{token:authToken}})
-      .then(()=>{ toast("登录成功"); initTheme(); refreshAll(); })
-      .catch(e=>toast(e.message, true));
+    uiPrompt("需要 Web 管理 token", {placeholder:"请输入 token"}).then(input=>{
+      if(input === null){ toast("未授权：请配置 token 后刷新页面", true); loginShown = false; return; }
+      authToken = String(input).trim();
+      loginShown = false;
+      api("/api/login", {method:"POST", body:{token:authToken}})
+        .then(()=>{ toast("登录成功"); initTheme(); refreshAll(); })
+        .catch(e=>toast(e.message, true));
+    });
   }
 
   async function refreshAll(){
@@ -809,10 +924,12 @@
 
   // 主动恢复系统原始 DNS；连接不中断，下一轮重连会按启动配置重新应用自定义 DNS。
   function resetDNS(){
-    if(!window.confirm("恢复系统原始 DNS？连接会保持")) return;
-    api("/api/dns/reset", {method:"POST"})
-      .then(r=>{ toast((r && r.message) || "已恢复系统原始 DNS"); refreshAll(); })
-      .catch(e=>toast(e.message, true));
+    uiConfirm("恢复系统原始 DNS？连接会保持").then(ok=>{
+      if(!ok) return;
+      api("/api/dns/reset", {method:"POST"})
+        .then(r=>{ toast((r && r.message) || "已恢复系统原始 DNS"); refreshAll(); })
+        .catch(e=>toast(e.message, true));
+    });
   }
 
   function showDisconnected(){
@@ -827,16 +944,21 @@
     setConnectControls(false, false);
   }
 
+  // 高亮/说明只以后端真实 mode 为准（policyView.mode 来自 /api/routes 轮询）。
+  // 历史 bug：曾以 selectedCard（点击记录）优先，导致"点了没切也高亮""两个页面实例
+  // 各自维护 selectedCard 而分叉"，用户看到的状态与后端实际策略不符。
+  // selectedCard 仅用于在确认弹窗等待期间做临时预览，弹窗结束（成功/取消）即清掉并回落后端。
+  function currentMode(){
+    return (policyView && policyView.mode) || (status && status.mode) || "tunnel_only";
+  }
   function renderStrategies(){
     const grid = $("strategyGrid");
     grid.innerHTML = "";
-    const mode = policyView ? policyView.mode : (status && status.mode) || "tunnel_only";
-    // 固定版/自定义版现在是不同 mode，各亮各的；有点击记录时以 selectedCard 为准。
-    const highlightKey = mode;
+    const highlightKey = selectedCard || currentMode();
     ORDER.forEach(key=>{
       const s = STRATEGIES[key];
       const el = document.createElement("div");
-      el.className = "strategy" + (key === (selectedCard || highlightKey) ? " active" : "");
+      el.className = "strategy" + (key === highlightKey ? " active" : "");
       el.innerHTML =
         '<div class="top"><span class="radio"></span><span class="name">'+s.name+'</span></div>'+
         '<div class="desc">'+s.desc+'</div>'+
@@ -847,9 +969,7 @@
   }
 
   function renderNote(){
-    const mode = policyView ? policyView.mode : (status && status.mode) || "tunnel_only";
-    // 说明文字跟随当前选中的卡片，避免点了新卡却仍显示旧卡的提示。
-    const s = STRATEGIES[selectedCard] || STRATEGIES[mode] || STRATEGIES.tunnel_only;
+    const s = STRATEGIES[selectedCard] || STRATEGIES[currentMode()] || STRATEGIES.tunnel_only;
     const note = $("strategyNote");
     note.className = "strategy-note " + s.level;
     $("noteText").textContent = s.note;
@@ -921,11 +1041,17 @@
         if(!cidr) return;
         // 后端护栏：删空会自动回填默认三段（避免内网/SSH 全部走隧道）。
         // 删最后一条前明确告知，避免用户以为删除失效。
-        if(excludes.length === 1 &&
-           !window.confirm("至少保留一条局域网例外以保护内网访问与 SSH，删除后将自动恢复默认三段。确认删除吗？")) return;
-        api("/api/lan-excludes/"+encodeURIComponent(cidr), {method:"DELETE"})
-          .then(()=>{ toast("已移除局域网例外 "+cidr); refreshAll(); })
-          .catch(e=>toast(e.message, true));
+        const doDelete = ()=>{
+          api("/api/lan-excludes/"+encodeURIComponent(cidr), {method:"DELETE"})
+            .then(()=>{ toast("已移除局域网例外 "+cidr); refreshAll(); })
+            .catch(e=>toast(e.message, true));
+        };
+        if(excludes.length === 1){
+          uiConfirm("至少保留一条局域网例外以保护内网访问与 SSH，删除后将自动恢复默认三段。确认删除吗？", {danger:true})
+            .then(ok=>{ if(ok) doDelete(); });
+        } else {
+          doDelete();
+        }
       });
     });
   }
@@ -974,17 +1100,31 @@
     // 固定版/自定义版为独立 mode：applyMode 缺省即卡片 key，两张卡提交不同 mode。
     const applyMode = s.applyMode || key;
     if(!status || !status.connected){ toast("当前未连接，无法切换策略", true); return; }
+    // 短路判断放在改高亮之前：目标 mode 已是后端当前 mode 时，纯 no-op，
+    // 不动 selectedCard，避免"点了却没发请求却高亮"的假象。
+    if(applyMode === (policyView && policyView.mode)) return;
     selectedCard = key;
     renderStrategies(); renderNote();
-    if(applyMode === (policyView && policyView.mode)) return;
-    let confirmed = true;
+    // 提交成功后清掉临时预览高亮，让高亮回落到后端真实 mode（refreshAll 已刷新 policyView）。
+    const afterApplied = (r)=>{
+      selectedCard = null;
+      refreshAll();
+      toast("策略「"+s.name+"」已提交："+((r&&r.status)||"applied"));
+    };
+    const sendPolicy = (confirmed)=>{
+      api("/api/policy", {method:"POST", body:{mode:applyMode, sshConfirmed:confirmed}})
+        .then(afterApplied)
+        .catch(e=>{ selectedCard = null; renderStrategies(); renderNote(); toast(e.message, true); });
+    };
     if(applyMode === "global" || applyMode === "global_exclude_lan" || applyMode === "global_exclude_custom"){
-      confirmed = window.confirm("高危：全局策略将改变默认路由。Linux 走策略路由保护 SSH 回包；Windows 为降级实现无法完全保护。确认继续？");
-      if(!confirmed){ selectedCard = null; renderStrategies(); renderNote(); return; }
+      uiConfirm("高危：全局策略将改变默认路由。Linux 走策略路由保护 SSH 回包；Windows 为降级实现无法完全保护。确认继续？", {danger:true, okText:"确认切换"})
+        .then(ok=>{
+          if(!ok){ selectedCard = null; renderStrategies(); renderNote(); return; }
+          sendPolicy(true);
+        });
+      return;
     }
-    api("/api/policy", {method:"POST", body:{mode:applyMode, sshConfirmed:confirmed}})
-      .then(r=>{ toast("策略「"+s.name+"」已提交："+((r&&r.status)||"applied")); refreshAll(); })
-      .catch(e=>toast(e.message, true));
+    sendPolicy(true);
   }
 
   // LAN 例外仅在「全局路由排除自定义」且已连接时可增删；固定版三段不可编辑。
@@ -1225,6 +1365,14 @@
   $("dnsServersInput").addEventListener("keydown", e=>{ if(e.key==="Enter") applyDNS(); });
   $("dnsResetBtn").addEventListener("click", resetDNS);
   $("applyBtn").addEventListener("click", apply);
+
+  // 自定义弹窗按钮：确认 / 取消 / 点遮罩关闭（点卡片内部不关闭）
+  $("modalOk").addEventListener("click", ()=>{
+    const input = $("modalInput");
+    closeModal(input.hidden ? true : input.value);
+  });
+  $("modalCancel").addEventListener("click", ()=>closeModal(null));
+  $("modalRoot").addEventListener("click", e=>{ if(e.target === $("modalRoot")) closeModal(null); });
 
   // ---- 初始化：先探测认证，再拉取真实数据；2s 轮询与架构 §3.3 一致 ----
   initCharts();

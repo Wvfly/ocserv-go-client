@@ -9,6 +9,36 @@ import (
 	"time"
 )
 
+// TestOwnerUIDGIDFromEnv 覆盖提权链路注入的 uid/gid 解析；无变量时保持旧行为。
+func TestOwnerUIDGIDFromEnv(t *testing.T) {
+	tests := []struct {
+		name    string
+		uid     string
+		gid     string
+		wantOK  bool
+		wantUID int
+		wantGID int
+	}{
+		{name: "no env", uid: "", gid: ""},
+		{name: "both set", uid: " 501 ", gid: "20", wantOK: true, wantUID: 501, wantGID: 20},
+		{name: "uid only", uid: "501", gid: ""},
+		{name: "gid only", uid: "", gid: "20"},
+		{name: "invalid", uid: "abc", gid: "20"},
+		{name: "negative", uid: "501", gid: "-1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("GOVPN_UI_OWNER_UID", tt.uid)
+			t.Setenv("GOVPN_UI_OWNER_GID", tt.gid)
+			uid, gid, ok := ownerUIDGIDFromEnv()
+			if ok != tt.wantOK || uid != tt.wantUID || gid != tt.wantGID {
+				t.Fatalf("ownerUIDGIDFromEnv() = (%d, %d, %v)，期望 (%d, %d, %v)",
+					uid, gid, ok, tt.wantUID, tt.wantGID, tt.wantOK)
+			}
+		})
+	}
+}
+
 func TestPayloadNameIsStable(t *testing.T) {
 	if got := PayloadName(); got != "GOVPN-CRED-v1\n" {
 		t.Errorf("PayloadName = %q", got)

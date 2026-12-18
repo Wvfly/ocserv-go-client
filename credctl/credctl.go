@@ -16,6 +16,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -37,6 +39,18 @@ var ErrInvalidPayload = errors.New("credctl: 非法凭据载荷")
 
 // ErrNoListener 表示目标进程未在监听凭据通道（已退出/版本不符/权限被拒）。
 var ErrNoListener = errors.New("连接进程未响应凭据投递")
+
+// ownerUIDGIDFromEnv 解析桌面壳提权链路注入的原用户 uid/gid。
+// 本函数不区分平台、不产生副作用，便于 Windows 本机单测；实际 chown 只在
+// Unix 侧监听端调用，且失败一律忽略。任一变量缺失/非法/负数都返回 ok=false。
+func ownerUIDGIDFromEnv() (int, int, bool) {
+	uid, uidErr := strconv.Atoi(strings.TrimSpace(os.Getenv("GOVPN_UI_OWNER_UID")))
+	gid, gidErr := strconv.Atoi(strings.TrimSpace(os.Getenv("GOVPN_UI_OWNER_GID")))
+	if uidErr != nil || gidErr != nil || uid < 0 || gid < 0 {
+		return 0, 0, false
+	}
+	return uid, gid, true
+}
 
 // CredentialPayload 是一次凭据投递的内容。
 // Password 必填；Server/Username 仅用于接收端核对上下文，便于日志排查串扰（不落盘）。

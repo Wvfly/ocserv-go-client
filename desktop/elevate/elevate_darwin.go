@@ -5,8 +5,12 @@ package elevate
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+
+	"github.com/govpn/ocserv-go-client/desktop/credential"
 )
 
 // Launch 通过 osascript 的 “with administrator privileges” 弹出系统密码框，
@@ -22,7 +26,27 @@ func (platformLauncher) Launch(exe string, args []string) (LaunchResult, error) 
 		return LaunchResult{}, fmt.Errorf("提权启动失败: exe 路径为空")
 	}
 
-	shellCmd := nohupCommand(exe, args)
+	// osascript 的提权环境是干净的：root 进程的 HOME/UserConfigDir 不再是 GUI
+	// 用户的路径。因此在普通用户 GUI 进程里解析并预建配置目录，把绝对路径与
+	// 原用户 uid/gid 作为 env 前缀传给提权后的 ui-daemon。
+	configDir, hasConfigDir := userGovpnConfigDir()
+	if hasConfigDir {
+		if err := os.MkdirAll(configDir, 0o700); err != nil {
+			// 目录预建失败时降级：不注入路径（退回旧行为），但仍注入 uid/gid。
+			configDir, hasConfigDir = "", false
+		}
+	}
+	if !hasConfigDir {
+		configDir = ""
+	}
+	// GUI 侧推导的 state 路径必须显式传给提权后的 root 后端：
+	// osascript 提权环境是干净的，后端读不到 GUI 的 GOVPN_STATE_PATH。
+	// 若不一致，GUI 会去 /run/govpn 连 socket，而后端在 /var/run/govpn 建，
+	// 表现为 "connect: no such file or directory"。
+	envPrefix := buildEnvPrefix(configDir, credential.StatePath(), os.Getuid(), os.Getgid())
+
+	tokens := append(envPrefix, nohupCommand(exe, args))
+	shellCmd := strings.Join(tokens, " ")
 	// do shell script 的参数是 AppleScript 字符串字面量，需转义反斜杠和双引号。
 	script := `do shell script "` + appleScriptQuote(shellCmd) + `" with administrator privileges`
 
@@ -45,9 +69,14 @@ func nohupCommand(exe string, args []string) string {
 	return "nohup " + strings.Join(tokens, " ") + " >/dev/null 2>&1 &"
 }
 
-// shellQuote 按 POSIX sh 规则给单个 token 加单引号；内嵌单引号用反斜杠转义写法。
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+// userGovpnConfigDir 在普通用户 GUI 进程里解析 <UserConfigDir>/govpn。
+// 解析失败返回 ok=false，调用方据此降级为不注入 GOVPN_UI_CONFIG_DIR。
+func userGovpnConfigDir() (string, bool) {
+	base, err := os.UserConfigDir()
+	if err != nil || strings.TrimSpace(base) == "" {
+		return "", false
+	}
+	return filepath.Join(base, "govpn"), true
 }
 
 // appleScriptQuote 将 s 转义为 AppleScript 双引号字符串字面量的内容（不含外层引号）。

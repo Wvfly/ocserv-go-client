@@ -1,0 +1,44 @@
+{
+  "_comment": "goversioninfo v1.7.0 配置：IconPath 指向 desktop/icon.ico（相对构建时 cwd=desktop/）。构建脚本会再用 -icon 显式覆盖以支持 ICON_ICO 环境变量。生成的 .syso 由 Go 链接器自动嵌入 govpn-desktop.exe / govpn-ui.exe。",
+  "FixedFileInfo": {
+    "FileVersion": {
+      "Major": 1,
+      "Minor": 0,
+      "Patch": 0,
+      "Build": 0
+    },
+    "ProductVersion": {
+      "Major": 1,
+      "Minor": 0,
+      "Patch": 0,
+      "Build": 0
+    },
+    "FileFlagsMask": "3f",
+    "FileFlags": "00",
+    "FileOS": "040004",
+    "FileType": "01",
+    "FileSubType": "00"
+  },
+  "StringFileInfo": {
+    "Comments": "",
+    "CompanyName": "govpn",
+    "FileDescription": "govpn 桌面端",
+    "FileVersion": "1.0.0.0",
+    "InternalName": "govpn-desktop",
+    "LegalCopyright": "",
+    "LegalTrademarks": "",
+    "OriginalFilename": "govpn-desktop.exe",
+    "PrivateBuild": "",
+    "ProductName": "govpn 桌面端",
+    "ProductVersion": "1.0.0.0",
+    "SpecialBuild": ""
+  },
+  "VarFileInfo": {
+    "Translation": {
+      "LangID": "0409",
+      "CharsetID": "04B0"
+    }
+  },
+  "IconPath": "icon.ico",
+  "ApplicationIconPath": "icon.ico"
+}

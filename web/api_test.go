@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/govpn/ocserv-go-client/config"
 	"github.com/govpn/ocserv-go-client/model"
@@ -605,5 +606,318 @@ func TestDNSControllerFailureEnvelope(t *testing.T) {
 	got := dnsDataMap(t, rec)
 	if got["status"] != "failed" {
 		t.Errorf("failed 状态应透传: %+v", got)
+	}
+}
+
+// ---- fake ConnectController：由常驻管理后端（ui.Manager）在真实环境实现 ----
+
+type fakeConnectController struct {
+	connectCalls     int
+	disconnectCalls  int
+	lastReq          model.ConnectRequestDTO
+	connectResult    model.ConnectResultDTO
+	disconnectResult model.DisconnectResultDTO
+}
+
+func (f *fakeConnectController) Connect(_ context.Context, req model.ConnectRequestDTO) model.ConnectResultDTO {
+	f.connectCalls++
+	f.lastReq = req
+	if f.connectResult.Status != "" {
+		return f.connectResult
+	}
+	return model.ConnectResultDTO{Status: "connecting", Message: "连接已发起", PID: 4242}
+}
+
+func (f *fakeConnectController) Disconnect(context.Context) model.DisconnectResultDTO {
+	f.disconnectCalls++
+	if f.disconnectResult.Status != "" {
+		return f.disconnectResult
+	}
+	return model.DisconnectResultDTO{Status: "disconnected", Message: "已断开"}
+}
+
+// TestConnectEndpoints 覆盖连接控制两端点：方法护栏、未注入 501、
+// route_mode 规范化/非法值拦截、正常信封与 snake_case 字段契约。
+func TestConnectEndpoints(t *testing.T) {
+	cfg := config.WebConfig{Listen: "127.0.0.1", Port: 8300}
+	st := &fakeState{}
+
+	// 未注入 connectCtl：用原 New 构造，两个端点都应返回 501。
+	base, err := New(cfg, st, &fakeController{})
+	if err != nil {
+		t.Fatalf("New() 失败: %v", err)
+	}
+	for _, path := range []string{"/api/connect", "/api/disconnect"} {
+		rec := doRequest(t, base.Handler(), http.MethodPost, path, `{}`, "")
+		if rec.Code != http.StatusNotImplemented {
+			t.Errorf("未注入控制器 POST %s 应 501, 实际 %d: %s", path, rec.Code, rec.Body.String())
+		}
+		if env := decodeEnvelope(t, rec); env.Code == 0 || env.Message == "" {
+			t.Errorf("501 信封异常: %+v", env)
+		}
+	}
+
+	ctl := &fakeConnectController{}
+	srv, err := NewWithConnect(cfg, st, &fakeController{}, ctl)
+	if err != nil {
+		t.Fatalf("NewWithConnect() 失败: %v", err)
+	}
+
+	// 错误方法一律 405（先于控制器调用）。
+	for _, path := range []string{"/api/connect", "/api/disconnect"} {
+		rec := doRequest(t, srv.Handler(), http.MethodGet, path, "", "")
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Errorf("GET %s 应 405, 实际 %d", path, rec.Code)
+		}
+	}
+	if ctl.connectCalls != 0 || ctl.disconnectCalls != 0 {
+		t.Errorf("非法方法不应调用控制器: connect=%d disconnect=%d", ctl.connectCalls, ctl.disconnectCalls)
+	}
+
+	// 正常 connect：200 + code=0，data 字段全 snake_case，route_mode 规范化。
+	rec := doRequest(t, srv.Handler(), http.MethodPost, "/api/connect",
+		`{"route_mode":" CUSTOM ","server":"vpn.example.com:443","username":"alice","auth":"pwd","fingerprint":"SHA256:abc","dtls":true}`, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/connect = %d: %s", rec.Code, rec.Body.String())
+	}
+	env := decodeEnvelope(t, rec)
+	if env.Code != 0 {
+		t.Fatalf("成功响应 code 应为 0: %+v", env)
+	}
+	if ctl.connectCalls != 1 || ctl.lastReq.RouteMode != ModeCustom || !ctl.lastReq.DTLS {
+		t.Errorf("Connect 参数异常: calls=%d req=%+v", ctl.connectCalls, ctl.lastReq)
+	}
+	if ctl.lastReq.Server != "vpn.example.com:443" || ctl.lastReq.Username != "alice" ||
+		ctl.lastReq.Auth != "pwd" || ctl.lastReq.Fingerprint != "SHA256:abc" {
+		t.Errorf("Connect 请求字段透传异常: %+v", ctl.lastReq)
+	}
+	raw, err := json.Marshal(env.Data)
+	if err != nil {
+		t.Fatalf("序列化 /api/connect data 失败: %v", err)
+	}
+	var got map[string]interface{}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("解析 /api/connect data 失败: %v", err)
+	}
+	for key, want := range map[string]interface{}{
+		"status":  "connecting",
+		"message": "连接已发起",
+		"pid":     float64(4242),
+	} {
+		if got[key] != want {
+			t.Errorf("POST /api/connect 字段 %q = %v, 期望 %v: %s", key, got[key], want, raw)
+		}
+	}
+	for _, bad := range []string{"Status", "Message", "PID"} {
+		if _, ok := got[bad]; ok {
+			t.Errorf("POST /api/connect 出现 PascalCase 键 %q: %s", bad, raw)
+		}
+	}
+
+	// 省略 route_mode 也应成功（空值交给后端默认），且不含 password/token 键。
+	rec = doRequest(t, srv.Handler(), http.MethodPost, "/api/connect", `{}`, "")
+	if rec.Code != http.StatusOK || decodeEnvelope(t, rec).Code != 0 {
+		t.Errorf("空请求体应成功: %d %s", rec.Code, rec.Body.String())
+	}
+	if ctl.connectCalls != 2 || ctl.lastReq.RouteMode != "" {
+		t.Errorf("空 route_mode 应透传空串: %+v", ctl.lastReq)
+	}
+
+	// 非法 route_mode：400，且不调用控制器。
+	before := ctl.connectCalls
+	for _, body := range []string{`{"route_mode":"bogus"}`, `{oops`} {
+		rec = doRequest(t, srv.Handler(), http.MethodPost, "/api/connect", body, "")
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("POST %s 应 400, 实际 %d: %s", body, rec.Code, rec.Body.String())
+		}
+		if env := decodeEnvelope(t, rec); env.Code == 0 || env.Message == "" {
+			t.Errorf("错误信封异常: %+v", env)
+		}
+	}
+	if ctl.connectCalls != before {
+		t.Errorf("非法请求不应调用 Connect: %d", ctl.connectCalls)
+	}
+
+	// 正常 disconnect：200 + code=0 + snake_case data。
+	rec = doRequest(t, srv.Handler(), http.MethodPost, "/api/disconnect", "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/disconnect = %d: %s", rec.Code, rec.Body.String())
+	}
+	env = decodeEnvelope(t, rec)
+	if env.Code != 0 || ctl.disconnectCalls != 1 {
+		t.Fatalf("disconnect 信封/调用异常: %+v calls=%d", env, ctl.disconnectCalls)
+	}
+	got = dnsDataMap(t, rec)
+	if got["status"] != "disconnected" || got["message"] != "已断开" {
+		t.Errorf("disconnect data 异常: %+v", got)
+	}
+	for _, bad := range []string{"Status", "Message"} {
+		if _, ok := got[bad]; ok {
+			t.Errorf("POST /api/disconnect 出现 PascalCase 键 %q", bad)
+		}
+	}
+}
+
+// ---- fake ThemeController（真实实现在 ui.Manager，web 测试不 import ui）----
+
+type fakeThemeController struct {
+	theme    string
+	getCalls int
+	setCalls int
+}
+
+func (f *fakeThemeController) GetTheme() model.ThemeDTO {
+	f.getCalls++
+	return model.ThemeDTO{Theme: f.theme}
+}
+
+func (f *fakeThemeController) SetTheme(theme string) model.ThemeDTO {
+	f.setCalls++
+	f.theme = theme
+	return model.ThemeDTO{Theme: theme}
+}
+
+// TestThemeEndpoints 覆盖 /api/theme：nil 控制器默认回退、GET/POST 往返、
+// 四值白名单校验、大小写归一化、非法值 400、坏 JSON 400 与方法 405。
+func TestThemeEndpoints(t *testing.T) {
+	cfg := config.WebConfig{Listen: "127.0.0.1", Port: 8300}
+	st := &fakeState{}
+
+	// 未注入控制器：GET 默认深墨蓝；POST 合法值回显但不落盘。
+	base, err := New(cfg, st, &fakeController{})
+	if err != nil {
+		t.Fatalf("New() 失败: %v", err)
+	}
+	rec := doRequest(t, base.Handler(), http.MethodGet, "/api/theme", "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/theme（nil 控制器）= %d: %s", rec.Code, rec.Body.String())
+	}
+	got := dnsDataMap(t, rec)
+	if got["theme"] != "ink_blue" {
+		t.Errorf("nil 控制器应回退默认主题: %+v", got)
+	}
+	if _, ok := got["Theme"]; ok {
+		t.Errorf("ThemeDTO 出现 PascalCase 键: %+v", got)
+	}
+	rec = doRequest(t, base.Handler(), http.MethodPost, "/api/theme", `{"theme":"sage"}`, "")
+	if rec.Code != http.StatusOK || dnsDataMap(t, rec)["theme"] != "sage" {
+		t.Errorf("nil 控制器 POST 应回显规范值: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 注入控制器后验证真实读写路径。
+	ctl := &fakeThemeController{theme: "ink_blue"}
+	srv, err := New(cfg, st, &fakeController{})
+	if err != nil {
+		t.Fatalf("New() 失败: %v", err)
+	}
+	srv.SetThemeController(ctl)
+
+	rec = doRequest(t, srv.Handler(), http.MethodGet, "/api/theme", "", "")
+	if rec.Code != http.StatusOK || ctl.getCalls != 1 {
+		t.Fatalf("GET /api/theme = %d, getCalls=%d", rec.Code, ctl.getCalls)
+	}
+	if got := dnsDataMap(t, rec); got["theme"] != "ink_blue" {
+		t.Errorf("GET data = %+v", got)
+	}
+
+	for _, tc := range []struct{ body, want string }{
+		{`{"theme":"terracotta"}`, "terracotta"},
+		{`{"theme":"SAGE"}`, "sage"},
+		{`{"theme":"  charcoal  "}`, "charcoal"},
+		{`{"theme":"ink_blue"}`, "ink_blue"},
+	} {
+		rec = doRequest(t, srv.Handler(), http.MethodPost, "/api/theme", tc.body, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST %s = %d: %s", tc.body, rec.Code, rec.Body.String())
+		}
+		env := decodeEnvelope(t, rec)
+		if env.Code != 0 {
+			t.Errorf("成功响应 code 应为 0: %+v", env)
+		}
+		got := dnsDataMap(t, rec)
+		if got["theme"] != tc.want {
+			t.Errorf("POST %s data = %+v, 期望 theme=%q", tc.body, got, tc.want)
+		}
+	}
+	if ctl.setCalls != 4 || ctl.theme != "ink_blue" {
+		t.Errorf("SetTheme 调用异常: calls=%d theme=%q", ctl.setCalls, ctl.theme)
+	}
+
+	// 非法值/坏 JSON 一律 400，绝不调用控制器。
+	before := ctl.setCalls
+	for _, body := range []string{`{"theme":"bogus"}`, `{"theme":""}`, `{oops`} {
+		rec = doRequest(t, srv.Handler(), http.MethodPost, "/api/theme", body, "")
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("POST %s 应 400, 实际 %d: %s", body, rec.Code, rec.Body.String())
+		}
+		if env := decodeEnvelope(t, rec); env.Code == 0 || env.Message == "" {
+			t.Errorf("错误信封异常: %+v", env)
+		}
+	}
+	if ctl.setCalls != before {
+		t.Errorf("非法请求不应调用 SetTheme: %d", ctl.setCalls)
+	}
+
+	// 错误方法 405。
+	rec = doRequest(t, srv.Handler(), http.MethodPut, "/api/theme", `{"theme":"sage"}`, "")
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("PUT /api/theme 应 405, 实际 %d", rec.Code)
+	}
+}
+
+// TestQuitEndpoint 覆盖 /api/quit：仅 POST 触发优雅退出、返回 code=0 信封；
+// 非 POST（含 GET 守护）一律 405 且不得触发关闭；RequestShutdown/Close 幂等不 panic。
+// 每个用例使用独立 Server 实例，避免退出信号关闭 httptest 共享的服务影响其它测试。
+func TestQuitEndpoint(t *testing.T) {
+	// POST：200 + code=0，并触发 done 关闭（Start 会据此收尾退出）。
+	srv, _, _ := newTestServer(t, "")
+	rec := doRequest(t, srv.Handler(), http.MethodPost, "/api/quit", "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/quit = %d: %s", rec.Code, rec.Body.String())
+	}
+	if env := decodeEnvelope(t, rec); env.Code != 0 {
+		t.Errorf("成功响应 code 应为 0: %+v", env)
+	}
+	select {
+	case <-srv.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("POST /api/quit 后应触发关闭（done 未关闭）")
+	}
+	// 退出端点再次调用 + 显式 Close 都不得 panic（幂等）。
+	rec = doRequest(t, srv.Handler(), http.MethodPost, "/api/quit", "", "")
+	if rec.Code != http.StatusOK {
+		t.Errorf("重复 POST /api/quit = %d", rec.Code)
+	}
+	if err := srv.Close(); err != nil {
+		t.Errorf("RequestShutdown 后 Close 不应报错: %v", err)
+	}
+
+	// 守护：GET /api/quit 必须是 405，且不得触发关闭（退出端点不能暴露成 GET）。
+	srvGet, _, _ := newTestServer(t, "")
+	rec = doRequest(t, srvGet.Handler(), http.MethodGet, "/api/quit", "", "")
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /api/quit = %d, 期望 405: %s", rec.Code, rec.Body.String())
+	}
+	if env := decodeEnvelope(t, rec); env.Code == 0 {
+		t.Errorf("405 响应 code 应非 0: %+v", env)
+	}
+	select {
+	case <-srvGet.done:
+		t.Fatal("GET /api/quit 不应触发关闭")
+	default:
+	}
+
+	// 其它非 POST 方法同样 405 且不触发关闭。
+	for _, method := range []string{http.MethodPut, http.MethodDelete} {
+		guard, _, _ := newTestServer(t, "")
+		rec = doRequest(t, guard.Handler(), method, "/api/quit", "", "")
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Errorf("%s /api/quit = %d, 期望 405", method, rec.Code)
+		}
+		select {
+		case <-guard.done:
+			t.Errorf("%s /api/quit 不应触发关闭", method)
+		default:
+		}
 	}
 }

@@ -326,7 +326,7 @@ func TestApplyPlanRerunAlreadyExistsAllRoutesIdempotent(t *testing.T) {
 
 	def := net.IPNet{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)}
 	exclude := net.IPNet{IP: net.ParseIP("10.0.0.0").To4(), Mask: net.CIDRMask(8, 32)}
-	tunnel := net.IPNet{IP: net.ParseIP("43.138.189.225").To4(), Mask: net.CIDRMask(32, 32)}
+	tunnel := net.IPNet{IP: net.ParseIP("203.0.113.77").To4(), Mask: net.CIDRMask(32, 32)}
 	plan := &RoutePlan{
 		RequestedMode: ModeGlobalExcludeLAN,
 		DefaultRoute:  &model.Route{Dest: def},
@@ -353,7 +353,7 @@ func TestApplyPlanRerunAlreadyExistsAllRoutesIdempotent(t *testing.T) {
 	want := map[string]bool{
 		"0.0.0.0/0":         false,
 		"10.0.0.0/8":        false,
-		"43.138.189.225/32": false,
+		"203.0.113.77/32": false,
 	}
 	routes := p.planRoutes()
 	for _, rs := range routes {
@@ -456,7 +456,7 @@ func TestApplyPlanTunnelRouteRealFailureStillFails(t *testing.T) {
 	p.runner = func(args ...string) ([]byte, error) {
 		joined := strings.Join(args, " ")
 		calls = append(calls, joined)
-		if strings.Contains(joined, "add route 43.138.189.225/32") {
+		if strings.Contains(joined, "add route 203.0.113.77/32") {
 			return []byte("The parameter is incorrect.\r\n"), errors.New("exit status 1")
 		}
 		return nil, nil
@@ -464,7 +464,7 @@ func TestApplyPlanTunnelRouteRealFailureStillFails(t *testing.T) {
 	p.cmdRunner = func(name string, args ...string) ([]byte, error) { return nil, nil }
 
 	def := net.IPNet{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)}
-	tunnel := net.IPNet{IP: net.ParseIP("43.138.189.225").To4(), Mask: net.CIDRMask(32, 32)}
+	tunnel := net.IPNet{IP: net.ParseIP("203.0.113.77").To4(), Mask: net.CIDRMask(32, 32)}
 	plan := &RoutePlan{
 		RequestedMode: ModeGlobalExcludeLAN,
 		DefaultRoute:  &model.Route{Dest: def},
@@ -474,7 +474,7 @@ func TestApplyPlanTunnelRouteRealFailureStillFails(t *testing.T) {
 	if err == nil {
 		t.Fatal("隧道路由真失败应让 ApplyPlan 返回错误")
 	}
-	if !strings.Contains(err.Error(), "添加隧道路由 43.138.189.225/32 失败") {
+	if !strings.Contains(err.Error(), "添加隧道路由 203.0.113.77/32 失败") {
 		t.Fatalf("错误信息应指明隧道路由失败, 实际 %v", err)
 	}
 	rolledBack := false

@@ -36,6 +36,20 @@ type Controller interface {
 	ResetDNS(ctx context.Context) model.DNSApplyResultDTO
 }
 
+// ConnectController 提供连接生命周期入口，由常驻管理后端（ui.Manager）实现。
+// 与 web.Controller 分离：Session 已有 Connect(ctx) error，签名冲突。
+type ConnectController interface {
+	Connect(ctx context.Context, req model.ConnectRequestDTO) model.ConnectResultDTO
+	Disconnect(ctx context.Context) model.DisconnectResultDTO
+}
+
+// ThemeController 提供主题偏好读写入口，由常驻管理后端（ui.Manager）实现。
+// 与 web.Controller 分离：主题是桌面壳外观状态，不属于策略/路由/DNS 控制面。
+type ThemeController interface {
+	GetTheme() model.ThemeDTO
+	SetTheme(theme string) model.ThemeDTO
+}
+
 const (
 	contentTypeJSON = "application/json; charset=utf-8"
 	cookieName      = "govpn_token"
@@ -78,6 +92,18 @@ func requireMethod(w http.ResponseWriter, r *http.Request, method string) bool {
 	return true
 }
 
+// requireMethodOneOf 校验多个允许方法，复用 requireMethod 的 405 envelope 约定。
+func requireMethodOneOf(w http.ResponseWriter, r *http.Request, methods ...string) bool {
+	for _, method := range methods {
+		if r.Method == method {
+			return true
+		}
+	}
+	w.Header().Set("Allow", strings.Join(methods, ", "))
+	fail(w, http.StatusMethodNotAllowed, "仅支持 "+strings.Join(methods, "/")+" 方法")
+	return false
+}
+
 // routes 返回已注册 API handler（不含鉴权中间件，由 Server 包装）。
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
@@ -94,6 +120,10 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/dns/reset", s.handleDNSReset)
 	mux.HandleFunc("/api/policy", s.handleApplyPolicy)
 	mux.HandleFunc("/api/apply", s.handleApply)
+	mux.HandleFunc("/api/connect", s.handleConnect)
+	mux.HandleFunc("/api/disconnect", s.handleDisconnect)
+	mux.HandleFunc("/api/theme", s.handleTheme)
+	mux.HandleFunc("/api/quit", s.handleQuit)
 	return mux
 }
 
@@ -413,6 +443,119 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 	}
 	result := s.controller.ApplyPolicy(r.Context(), mode, true)
 	writeEnvelope(w, http.StatusOK, result, result.Message)
+}
+
+// handleConnect 发起连接：请求体刻意不含任何凭据（密码走独立 IPC），
+// route_mode 规范化后必须落在既有五种策略常量内（空值交给后端使用默认策略）。
+func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	if s.connectCtl == nil {
+		fail(w, http.StatusNotImplemented, "当前模式未启用连接控制")
+		return
+	}
+
+	var req model.ConnectRequestDTO
+	if err := decodeJSON(r, &req); err != nil {
+		fail(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	mode := strings.ToLower(strings.TrimSpace(req.RouteMode))
+	if mode != "" {
+		switch mode {
+		case ModeGlobal, ModeGlobalExcludeLAN, ModeGlobalExcludeCustom, ModeTunnelOnly, ModeCustom:
+		default:
+			fail(w, http.StatusBadRequest, fmt.Sprintf("未知路由策略 %q", req.RouteMode))
+			return
+		}
+	}
+	req.RouteMode = mode
+
+	result := s.connectCtl.Connect(r.Context(), req)
+	writeEnvelope(w, http.StatusOK, result, result.Message)
+}
+
+// handleDisconnect 断开当前连接（连接保持语义由 ConnectController 实现）。
+func (s *Server) handleDisconnect(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	if s.connectCtl == nil {
+		fail(w, http.StatusNotImplemented, "当前模式未启用连接控制")
+		return
+	}
+
+	result := s.connectCtl.Disconnect(r.Context())
+	writeEnvelope(w, http.StatusOK, result, result.Message)
+}
+
+// handleQuit 请求 Web 服务优雅停止，使 Start 返回、ui-daemon 进程自然退出。
+//
+// 安全边界：与现有端点一致——依赖 Server 的本机回环监听 + 可选 token 鉴权
+// （token 为空即关闭鉴权，由 Authenticator 中间件统一拦截 /api/*）。
+// 此端点仅用于桌面壳本地退出提权后端；若在非回环地址部署，务必配置 token 保护，
+// 否则任何能访问该地址者都可令服务停止。
+//
+// 权衡：本端点全局注册（含普通 CLI --web 模式），不区分 ui-daemon / CLI。
+// CLI 用户以 Ctrl+C 退出，端点存在但无害，且均属本机本地操作；
+// 若按模式拆分反而需要额外注入开关，收益不足，故保持简单。
+func (s *Server) handleQuit(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	s.RequestShutdown()
+	writeEnvelope(w, http.StatusOK, struct{}{}, "ok")
+}
+
+// web 包不 import ui（保持依赖方向），主题四值白名单在此独立定义；
+// 与 ui.DefaultTheme / ui.ValidTheme 一致，由契约测试守护两边不漂移。
+const webDefaultTheme = "ink_blue"
+
+func validWebTheme(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "ink_blue", "terracotta", "sage", "charcoal":
+		return true
+	default:
+		return false
+	}
+}
+
+// handleTheme 读写桌面壳主题偏好：GET 未注入控制器时返回默认深墨蓝；
+// POST 只接受四值白名单，非法值 400（不调用控制器、不落盘）。
+func (s *Server) handleTheme(w http.ResponseWriter, r *http.Request) {
+	if !requireMethodOneOf(w, r, http.MethodGet, http.MethodPost) {
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		if s.themeCtl == nil {
+			writeEnvelope(w, http.StatusOK, model.ThemeDTO{Theme: webDefaultTheme}, "ok")
+			return
+		}
+		writeEnvelope(w, http.StatusOK, s.themeCtl.GetTheme(), "ok")
+	case http.MethodPost:
+		var req struct {
+			Theme string `json:"theme"`
+		}
+		if err := decodeJSON(r, &req); err != nil {
+			fail(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		theme := strings.ToLower(strings.TrimSpace(req.Theme))
+		if !validWebTheme(theme) {
+			fail(w, http.StatusBadRequest, fmt.Sprintf("未知主题 %q", req.Theme))
+			return
+		}
+		var result model.ThemeDTO
+		if s.themeCtl == nil {
+			// 未注入控制器：规范值回显但不落盘，保持无副作用。
+			result = model.ThemeDTO{Theme: theme}
+		} else {
+			result = s.themeCtl.SetTheme(theme)
+		}
+		writeEnvelope(w, http.StatusOK, result, "ok")
+	}
 }
 
 // validateRouteCIDR 规范化 CIDR；默认路由与 IPv6 一律拒绝（本批策略仅 IPv4）。

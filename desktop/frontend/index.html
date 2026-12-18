@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>govpn 正在准备登录</title>
+  <style>
+    :root { --accent:#2E4A62; --bg:#F5F1E9; --card:#FDFBF6; --border:#E4DCCD; --text:#292524; --muted:#57534E; }
+    html, body { height: 100%; margin: 0; }
+    body {
+      display: flex; align-items: center; justify-content: center;
+      background: var(--bg); color: var(--text);
+      font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+    .box {
+      text-align: center; padding: 34px 44px; background: var(--card);
+      border: 1.5px solid var(--border); border-radius: 8px;
+    }
+    .mark { width: 44px; height: 44px; margin: 0 auto 16px; display: block; }
+    .spinner {
+      width: 30px; height: 30px; margin: 0 auto 16px;
+      border: 3px solid var(--border); border-top-color: var(--accent);
+      border-radius: 50%; animation: spin 0.9s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    h1 { font-size: 17px; font-weight: 600; margin: 0 0 8px; }
+    p { font-size: 13px; color: var(--muted); margin: 0; line-height: 1.6; }
+    .dots { display: flex; gap: 8px; justify-content: center; margin-top: 18px; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <svg class="mark" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M12 2.5 20 6v5.5c0 5-3.3 8.4-8 10-4.7-1.6-8-5-8-10V6l8-3.5Z"/>
+      <path d="m9 12 2 2 4-4"/>
+    </svg>
+    <div class="spinner" aria-hidden="true"></div>
+    <h1>正在准备安全接入</h1>
+    <p>管理后端启动后即可登录。<br>如出现 UAC 或 SmartScreen 提示，请确认以继续。</p>
+    <div class="dots" aria-hidden="true">
+      <span class="dot" style="background:#2E4A62"></span>
+      <span class="dot" style="background:#A6553C"></span>
+      <span class="dot" style="background:#6E7A55"></span>
+      <span class="dot" style="background:#3A3630"></span>
+    </div>
+  </div>
+</body>
+</html>

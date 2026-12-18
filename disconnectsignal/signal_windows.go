@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -82,6 +83,12 @@ func Serve(pid int, onShutdown func(reason string)) (stop func(), err error) {
 		}
 	}()
 	return stop, nil
+}
+
+// TerminationSignals 返回本平台用于优雅退出的信号集合。
+// Windows 控制台只有 Ctrl+C 对应 os.Interrupt，SIGTERM 在此平台没有原生语义。
+func TerminationSignals() []os.Signal {
+	return []os.Signal{os.Interrupt}
 }
 
 // Advice 返回 Windows 平台排障建议：明确管理员身份与 Ctrl+C 兜底，

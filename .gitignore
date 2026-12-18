@@ -5,7 +5,11 @@ govpn
 govpn-linux-*
 govpn-darwin-*
 govpn-windows-*
+# 桌面壳二进制（desktop/ 与 desktop/build/ 下的 govpn-desktop-*）
+govpn-desktop-*
 *.test
+# goversioninfo 生成的 Windows 图标资源（构建脚本产出，不入库）
+*.syso
 
 # 打包产物
 dist/
@@ -16,8 +20,10 @@ wintun.dll
 
 # 临时构建/测试缓存目录
 tmp/
+_pkg_tmp/
 
 # ===== 系统/编辑器文件 =====
+.idea/
 .DS_Store
 Thumbs.db
 *.swp

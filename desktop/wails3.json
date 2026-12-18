@@ -1,0 +1,36 @@
+{
+  "_readme": [
+    "govpn 桌面端 Wails v3 项目元数据参考文件（本期未签名）。",
+    "格式依据：已核对 Wails v3.1.0 官方源码树（github.com/wailsapp/wails @ v3.1.0）与官方文档。v3 原生读取的构建配置是 wails.yaml（Wake 构建系统，schema 为 https://v3.wails.io/schemas/wails.v3.json）或 build/config.yml（Task 构建系统）；官方源码树中不存在名为 wails3.json 的配置文件。",
+    "因此本文件按任务清单保留为项目元数据参考，字段取自上述官方 v3 schema 的同名键；真正可执行的构建配置见同目录的 wails.yaml。",
+    "具体字段以 wails3 CLI 版本为准；bundle ID、图标路径、签名身份与版本号本期一律留空，不填写任何未确认的值。"
+  ],
+  "version": 3,
+  "project": {
+    "name": "govpn-desktop",
+    "product_name": "govpn 桌面端",
+    "binary_name": "govpn-desktop",
+    "package": ".",
+    "kind": "gui",
+    "identifier": "",
+    "icon": ""
+  },
+  "frontend": {
+    "directory": "frontend",
+    "disabled": true
+  },
+  "build": {
+    "output": "bin"
+  },
+  "darwin": {
+    "identifier": "",
+    "icon": "",
+    "minimum_version": "11.0",
+    "info_plist": "Info.plist"
+  },
+  "windows": {
+    "identifier": "",
+    "icon": ""
+  },
+  "_signing_note": "本期不做代码签名与公证：signing / notarization 字段一律不配置，禁止填入任何未确认的签名身份。前端为 go:embed 的内联 HTML，无 npm 构建步骤，故 frontend.disabled=true。版本号由发布流程注入，本模板不填。"
+}

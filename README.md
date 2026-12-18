@@ -142,7 +142,7 @@ sequenceDiagram
 ```text
 ocserv-go-client/
 ├── main.go                 # 程序入口
-├── Makefile                # build / cross-build / test / vet / package-windows
+├── Makefile                # build / cross-build / test / vet / package-windows / package-macos
 ├── auth/                   # ocserv 两阶段表单认证（含 MFA challenge 预留）
 ├── cstp/                   # CSTP 控制通道与 STF 帧封装
 ├── tlsutil/                # uTLS 指纹 profile（chrome / firefox）
@@ -193,7 +193,7 @@ git clone <repo> && cd ocserv-go-client
 go mod tidy
 
 make build                 # 当前平台，产出 ./govpn
-make cross-build           # 三平台交叉编译，产出 build/
+make cross-build           # 四目标交叉编译：linux/amd64 + darwin/amd64 + darwin/arm64 + windows/amd64，产出 build/
 make test                  # go test ./...
 make vet                   # go vet ./...
 make clean                 # 清理产物
@@ -222,6 +222,24 @@ make package-windows                     # 产出 dist\govpn-windows-amd64.zip
 > [!IMPORTANT]
 > `wintun.dll` 必须与 `govpn.exe` 同目录；非管理员运行退出码 `3`、DLL 缺失/位数错误退出码 `6`。
 > 随包分发的 `README-Windows.txt` 含 DLL 校验与适配器手工清理说明。
+
+### macOS 交付
+
+macOS 为**单二进制**（utun 由系统内核提供，无需驱动），分 Intel/Apple Silicon 两个架构：
+
+```bash
+make cross-build                         # 产出 build/govpn-darwin-amd64 与 build/govpn-darwin-arm64
+make package-macos                       # 产出 dist/govpn-macos-amd64.zip 与 dist/govpn-macos-arm64.zip
+
+# 运行：必须 sudo（utun/route/networksetup 均需 root）
+sudo ./govpn connect -s vpn.example.com -u alice --password-stdin --fingerprint chrome
+```
+
+> [!IMPORTANT]
+> 按芯片选包：`uname -m` 为 `x86_64` 用 amd64 版、`arm64` 用 Apple Silicon 版。
+> 非 root 运行退出码 `3`。macOS 无 `/run`，运行时目录自动指向 `/var/run/govpn/`（可用 `GOVPN_STATE_PATH` 覆盖）。
+> global 类策略与 Windows 同为降级模式（需重连完整生效）。随包 `README-macOS.txt` 含权限/路由/DNS/排障说明。
+> 本期未在 macOS 真机做端到端验证（仅交叉编译 + 纯函数单测 + 代码审查），首次真机使用请按说明逐步确认。
 
 ---
 
@@ -261,7 +279,7 @@ sudo ./govpn connect -s vpn.example.com -u alice --password-stdin --insecure
 <summary><b>④ 后台常驻 + Web 管理（推荐生产用法）</b></summary>
 
 ```bash
-# -D 默认开启内置 Web，父进程立即返回
+# -D 默认开启内置 Web；父进程等待连接就绪（最长 30s）才返回，连不上则明确报错
 GOVPN_WEB_TOKEN='s3cr3t' sudo ./govpn connect \
   -s vpn.example.com -u alice --password-stdin -D
 
@@ -321,7 +339,7 @@ sudo ./govpn connect -s ... -u alice --password-stdin \
 | `--reconnect-initial-backoff` | 否 | 1 | 自动重连退避初值（秒） |
 | `--reconnect-max-backoff` | 否 | 30 | 自动重连退避封顶（秒） |
 | `--reconnect-max-attempts` | 否 | 5 | 最大重连次数（1..100），5 次 = 首轮之外最多 5 次重连 |
-| `--daemon, -D` | 否 | 关闭 | 后台守护，父进程启动常驻子进程后立即返回 |
+| `--daemon, -D` | 否 | 关闭 | 后台守护，父进程等待子进程连接就绪（最长 30s）才返回；连不上/超时则强杀并明确报错 |
 | `--web` | 否 | 随 -D | 启用内置 Web 管理页（-D 时默认开，`--web=false` 关闭） |
 | `--listen` | 否 | 127.0.0.1 | Web 监听地址 |
 | `--port` | 否 | 8300 | Web 监听端口 |
@@ -572,7 +590,7 @@ ip route flush table 101
 <details>
 <summary><b>Q：`-d` 和 `-D` 有什么区别？</b></summary>
 
-`-d`（debug）输出调试日志；`-D`（daemon）后台守护、父进程立即返回且默认开启 Web。两者大小写敏感，可同时用。
+`-d`（debug）输出调试日志；`-D`（daemon）后台守护，父进程等待子进程连接就绪（最长 30s）后才返回、默认开启 Web，连不上会明确报错而非"假成功"。两者大小写敏感，可同时用。
 </details>
 
 <details>
@@ -599,6 +617,8 @@ govpn connect -s ... -u alice --password-stdin -D --listen 127.0.0.1 --port 9000
 
 Linux 推荐直接用 systemd（`govpn.service`，`Type=simple` 跑前台，journald 收日志）；检测到 `INVOCATION_ID` 时 `-D` 自动忽略，避免双重脱离。
 Unix 守护只设 `setsid`（与 `setpgid` 同设会触发 EPERM）；self re-exec 用绝对路径规避 Go 的 ErrDot。
+
+> **连接就绪确认（避免"假成功"）**：`-D` 不再在 fork 成功时就报告"已在后台启动"。子进程连接成功后经私有通道（Unix fd4 管道 / Windows 命名管道）回写 ready，父进程等待该信号（上限 30s）才报"已连接"；若子进程回报失败或超时，父进程强杀子进程、清理 PID/state 并以非零退出码明确报错。因此 `-D` 会从"立即返回"变为"阻塞至连上或失败（最长约 30s）"——这是刻意设计，避免后台进程实际没连上却提示成功。
 Windows 的 `-D` 是降级实现（DETACHED 自重启），生产服务化能力列入 P1。
 
 `govpn service install/start/stop/run` 已注册但为 P1 骨架：非 Windows 返回平台不支持，Windows 返回未启用。
@@ -635,7 +655,7 @@ govpn connect -s vpn.example.com -u alice --password-stdin --no-auto-reconnect
 | --- | --- | --- |
 | Linux | ✅ 完整实现与验收目标 | TUN + netlink **主表默认路由方案**（服务端/32 + LAN 例外走物理网关，最后 `default dev govpn0 metric 50`） |
 | Windows | ✅ 完整实现（管理员权限 + 官方签名 wintun.dll） | wintun TUN + netsh，global 类降级为主表默认路由 + 例外 |
-| macOS | ⚠️ 扩展点桩 | 返回「平台不支持」 |
+| macOS | ✅ 完整实现（sudo 权限，单二进制） | water utun + `/sbin/route` + `networksetup`；global 类降级为主表默认路由 + 例外（与 Windows 同语义），Intel/Apple Silicon 双架构 |
 
 ---
 
@@ -649,7 +669,7 @@ govpn connect -s vpn.example.com -u alice --password-stdin --no-auto-reconnect
 - **MFA/challenge 本期不支持**：认证层预留 `ChallengeResponder`，默认返回明确错误（退出码 4）。
 - **split tunnel 仅预留数据结构**（`Excluded`/`Route`）；IPv6、代理、kill-switch、配置文件仍为 P2 扩展位。自动重连已落地，详见[自动重连](#-自动重连)（默认开启，`--no-auto-reconnect` 可关闭）。
 - **DNS 改写**：Linux 以备份/恢复 `/etc/resolv.conf` 为主，`systemd-resolved` 环境可能被外部覆盖。
-- **状态文件路径**：默认 `/run/govpn/state.json`，可用 `GOVPN_STATE_PATH` 覆盖。
+- **状态文件路径**：Linux 默认 `/run/govpn/state.json`，macOS 自动指向 `/var/run/govpn/state.json`（macOS 无 `/run`）；均可用 `GOVPN_STATE_PATH` 覆盖。
 - **Windows 非单二进制**：依赖官方签名 `wintun.dll`（与 exe 同目录），0.14.1 amd64 从 <https://www.wintun.net/> 获取；
   DLL 可能被杀软误报，请用官网 SHA256 核对并加白名单。
 - **Windows 适配器残留**：断开只关句柄、不卸载驱动，重复连接复用同名适配器；强杀可能遗留，按 `README-Windows.txt` 手工清理。

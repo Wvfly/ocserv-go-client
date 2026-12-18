@@ -124,6 +124,18 @@ func (s *Session) UserInitiated() bool {
 	return s != nil && s.userDisconnect.Load()
 }
 
+// RequestDisconnect 供常驻管理后端主动断开当前会话：置 userDisconnect 标记并取消 runCtx，
+// 使 Connect 的 defer Close 走正常清理路径，不被 reconnect 误判为异常掉线。幂等。
+func (s *Session) RequestDisconnect() {
+	if s == nil {
+		return
+	}
+	s.userDisconnect.Store(true)
+	if s.cancel != nil {
+		s.cancel()
+	}
+}
+
 // ---- web.StateProvider 实现：进程内快照，零 IPC ----
 
 // publishSnapshot 发布连接快照（由 Connect 单写）。
@@ -944,6 +956,9 @@ func (s *Session) Connect(ctx context.Context) error {
 		return fmt.Errorf("session: 保存状态失败: %w", err)
 	}
 	s.stateOK = true
+	// daemon 子进程连接已就绪：经私有 fd 回写 ready，父进程收到才报 -D 启动成功。
+	// 非 daemon 子进程（前台）为 no-op；Once 保证自动重连多轮也只上报一次。
+	daemon.SignalChildReady()
 
 	// 8) 信号监听 + 转发循环（阻塞）。
 	s.watchSignals()

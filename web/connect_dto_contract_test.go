@@ -28,6 +28,12 @@ func TestConnectRequestDTOAdvancedFieldContract(t *testing.T) {
 		"ReconnectMaxBackoff":     "reconnect_max_backoff",
 		"ReconnectMaxAttempts":    "reconnect_max_attempts",
 		"DNS":                     "dns",
+		"WebSocket":               "websocket",
+		"WSPath":                  "ws_path",
+		"WSQuery":                 "ws_query",
+		"WSSubprotocol":           "ws_subprotocol",
+		"WSPingInterval":          "ws_ping_interval",
+		"WSFallback":              "ws_fallback",
 	}
 	typ := reflect.TypeOf(model.ConnectRequestDTO{})
 	for field, tag := range want {
@@ -48,8 +54,22 @@ func TestConnectRequestDTOAdvancedFieldContract(t *testing.T) {
 			t.Errorf("ConnectRequestDTO.%s json tag %q 缺少 omitempty（空值会覆盖 daemon 配置）", field, full)
 		}
 	}
-	if len(want) != 11 {
-		t.Fatalf("守护字段数应为 11，实际 %d", len(want))
+	if len(want) != 17 {
+		t.Fatalf("守护字段数应为 17，实际 %d", len(want))
+	}
+	// 指针语义：nil=未指定；&0 / &false=显式关闭，必须能被 omitempty 正常下发。
+	for field, wantKind := range map[string]reflect.Kind{
+		"WSPingInterval": reflect.Pointer,
+		"WSFallback":     reflect.Pointer,
+	} {
+		f, ok := typ.FieldByName(field)
+		if !ok {
+			t.Errorf("ConnectRequestDTO 缺少字段 %q", field)
+			continue
+		}
+		if f.Type.Kind() != wantKind {
+			t.Errorf("ConnectRequestDTO.%s 类型 = %s, 期望指针类型", field, f.Type)
+		}
 	}
 }
 

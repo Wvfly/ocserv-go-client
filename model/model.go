@@ -157,6 +157,16 @@ type ConnectRequestDTO struct {
 	ReconnectMaxBackoff     int      `json:"reconnect_max_backoff,omitempty"`
 	ReconnectMaxAttempts    int      `json:"reconnect_max_attempts,omitempty"`
 	DNS                     []string `json:"dns,omitempty"`
+
+	// ---- WebSocket 承载 CSTP（全部 omitempty；无凭据字段）----
+	WebSocket bool   `json:"websocket,omitempty"`
+	WSPath    string `json:"ws_path,omitempty"`
+	WSQuery   string `json:"ws_query,omitempty"`
+	// WSSubprotocol 是线协议版本标识（chat.v1），空值沿用 daemon 默认值。
+	WSSubprotocol string `json:"ws_subprotocol,omitempty"`
+	// 指针语义：nil=未指定；&0=显式禁用心跳；&false=显式关闭降级。
+	WSPingInterval *int  `json:"ws_ping_interval,omitempty"`
+	WSFallback     *bool `json:"ws_fallback,omitempty"`
 }
 
 // ThemeDTO 是 GET/POST /api/theme 的请求/响应 data（四套主题之一）。

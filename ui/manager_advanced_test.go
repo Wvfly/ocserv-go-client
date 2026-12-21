@@ -22,6 +22,7 @@ func TestManagerConnectAdvancedParams(t *testing.T) {
 			close(block)
 		}
 	}()
+	wsPing, wsFallback := 12, false
 	got := m.Connect(context.Background(), model.ConnectRequestDTO{
 		CertFile:                "/tmp/client.pem",
 		KeyFile:                 "/tmp/client.key",
@@ -34,6 +35,12 @@ func TestManagerConnectAdvancedParams(t *testing.T) {
 		ReconnectInitialBackoff: 2,
 		ReconnectMaxBackoff:     45,
 		ReconnectMaxAttempts:    3,
+		WebSocket:               true,
+		WSPath:                  "/chat/",
+		WSQuery:                 "q=1",
+		WSSubprotocol:           "chat.v2",
+		WSPingInterval:          &wsPing,
+		WSFallback:              &wsFallback,
 	})
 	if got.Status != "accepted" {
 		t.Fatalf("连接结果 = %+v", got)
@@ -55,6 +62,10 @@ func TestManagerConnectAdvancedParams(t *testing.T) {
 	if cfg.Reconnect.InitialBackoff != 2 || cfg.Reconnect.MaxBackoff != 45 ||
 		cfg.Reconnect.MaxAttempts != 3 {
 		t.Errorf("重连数值应在关闭时照样写入: %+v", cfg.Reconnect)
+	}
+	if !cfg.WebSocket || cfg.WSPath != "/chat/" || cfg.WSQuery != "q=1" ||
+		cfg.WSSubprotocol != "chat.v2" || cfg.WSPingInterval != 12 || cfg.WSFallback {
+		t.Errorf("WS 高级参数未覆盖: %+v", cfg)
 	}
 	if cfg.Password != "pw-1" {
 		t.Errorf("密码应仍来自 IPC 内存凭据: %q", cfg.Password)
@@ -88,5 +99,10 @@ func TestManagerConnectAdvancedEmptyValuesDoNotOverride(t *testing.T) {
 	}
 	if !cfg.Reconnect.Enabled || cfg.Reconnect.MaxAttempts != 5 {
 		t.Errorf("空重连参数不应改变基础配置: %+v", cfg.Reconnect)
+	}
+	if cfg.WebSocket || cfg.WSPath != config.DefaultWSPath ||
+		cfg.WSQuery != config.DefaultWSQuery || cfg.WSSubprotocol != config.DefaultWSSubprotocol ||
+		cfg.WSPingInterval != config.DefaultWSPingInterval || !cfg.WSFallback {
+		t.Errorf("空 WS 参数不应改变基础配置: %+v", cfg)
 	}
 }

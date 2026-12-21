@@ -48,6 +48,16 @@ type Credentials struct {
 	ReconnectMaxBackoff     int  `json:"reconnect_max_backoff,omitempty"`
 	ReconnectMaxAttempts    int  `json:"reconnect_max_attempts,omitempty"`
 
+	// ---- WebSocket 承载 CSTP（GUI 高级参数）----
+	// 这里用普通值类型以便复用「记住凭据」的零值删除机制；唯一改名点是
+	// WSNoFallback（勾选=禁用降级），构造 REST body 时取反为 WSFallback。
+	WebSocket      bool   `json:"websocket,omitempty"`
+	WSPath         string `json:"ws_path,omitempty"`
+	WSQuery        string `json:"ws_query,omitempty"`
+	WSSubprotocol  string `json:"ws_subprotocol,omitempty"`
+	WSPingInterval int    `json:"ws_ping_interval,omitempty"`
+	WSNoFallback   bool   `json:"ws_no_fallback,omitempty"`
+
 	// Theme 是用户本次选中的主题，仅供壳侧写入偏好，不参与连接请求。
 	Theme string `json:"theme,omitempty"`
 	// Remember 是「记住凭据（地址、用户名与密码）」勾选状态，仅供壳侧偏好持久化。
@@ -87,6 +97,8 @@ func validateCredentials(c Credentials) error {
 		c.Password, c.Server, c.Username,
 		c.Auth, c.Fingerprint, c.RouteMode, c.UserAgent,
 		c.CertFile, c.KeyFile, c.CAFile, c.Theme,
+		// WS 路径/查询串/子协议会进入 HTTP 升级请求，施加既有的长度与 NUL 校验。
+		c.WSPath, c.WSQuery, c.WSSubprotocol,
 	}
 	fields = append(fields, c.DNS...)
 	for _, field := range fields {

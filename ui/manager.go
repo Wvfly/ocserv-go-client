@@ -172,6 +172,28 @@ func (m *Manager) Connect(ctx context.Context, req model.ConnectRequestDTO) mode
 	if req.ReconnectMaxAttempts != 0 {
 		cfg.Reconnect.MaxAttempts = req.ReconnectMaxAttempts
 	}
+	// WebSocket：仅显式值才覆盖 daemon 基础配置（基础配置来自 config.Default()，
+	// 已携带契约默认值）。GUI 未启用 WS 时不会下发任何 ws_* 键，req.WebSocket
+	// 保持 false 且不写开关，daemon 继续走传统 CSTP，保持零回归。
+	if req.WebSocket {
+		cfg.WebSocket = true
+	}
+	if v := strings.TrimSpace(req.WSPath); v != "" {
+		cfg.WSPath = v
+	}
+	if v := strings.TrimSpace(req.WSQuery); v != "" {
+		cfg.WSQuery = v
+	}
+	if v := strings.TrimSpace(req.WSSubprotocol); v != "" {
+		cfg.WSSubprotocol = v
+	}
+	// 指针 nil=未指定（沿用基础配置）；&0 / &false 是用户显式关闭，必须生效。
+	if req.WSPingInterval != nil {
+		cfg.WSPingInterval = *req.WSPingInterval
+	}
+	if req.WSFallback != nil {
+		cfg.WSFallback = *req.WSFallback
+	}
 	if err := cfg.Validate(); err != nil {
 		return model.ConnectResultDTO{
 			Status: "failed", Message: reconnect.SanitizeReason(err.Error()), PID: m.pid,

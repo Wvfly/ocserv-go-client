@@ -291,7 +291,7 @@ func TestRenderLoginHTMLAdvancedResize(t *testing.T) {
 		`"govpn:size:" + w + ":" + h`,
 		`var w = 440;`,
 		`addEventListener("toggle"`,
-		`advanced.open ? 900 : 540`,
+		`advanced.open ? 640 : 540`,
 		"window._wails && typeof window._wails.invoke === \"function\"",
 	} {
 		if !strings.Contains(mainHTML, token) {

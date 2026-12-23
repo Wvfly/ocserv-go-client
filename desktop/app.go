@@ -38,14 +38,15 @@ const (
 	themeMessagePrefix = "govpn:theme:"
 	// themeChangedEvent 是壳侧写好主题后通知已加载状态页刷新的 Wails 事件名。
 	themeChangedEvent = "govpn:theme-changed"
-	// sizeMessagePrefix 是登录首屏请求调整主窗口高度的私有前缀，形如 govpn:size:440:760。
+	// sizeMessagePrefix 是登录首屏请求调整主窗口高度的私有前缀，形如 govpn:size:440:640。
 	sizeMessagePrefix = "govpn:size:"
-	// 登录窗是真正的小窗：初始 440x540、最小 420x460；高级参数展开时高度增至 loginExpandedHeight。
+	// 登录窗是真正的小窗：初始 440x540、最小 420x460；高级参数展开时高度增至 loginExpandedHeight（640），
+	// 与凭据弹窗高度一致，超出视口的内容由登录页 .wrap 滚动容器承接。
 	loginWindowWidth     = 440
 	loginWindowHeight    = 540
 	loginWindowMinWidth  = 420
 	loginWindowMinHeight = 460
-	loginExpandedHeight  = 760
+	loginExpandedHeight  = 640
 	// 连接成功后主窗口放大为管理窗（与历史管理页尺寸一致）。
 	statusWindowWidth     = 1120
 	statusWindowHeight    = 760

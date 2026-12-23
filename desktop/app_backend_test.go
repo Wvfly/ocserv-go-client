@@ -47,7 +47,7 @@ func noopDeps() (
 }
 
 // TestParseSizeMessage 守护 govpn:size:<w>:<h> 的解析与范围校验：
-// 折叠 440x540 / 展开 440x760 必须被接受，越界或畸形尺寸必须被拒绝。
+// 折叠 440x540 / 展开 440x640 必须被接受，越界或畸形尺寸必须被拒绝。
 func TestParseSizeMessage(t *testing.T) {
 	valid := []struct {
 		message string
@@ -55,8 +55,8 @@ func TestParseSizeMessage(t *testing.T) {
 		height  int
 	}{
 		{"govpn:size:440:540", 440, 540},
-		{"govpn:size:440:760", 440, 760},
-		{"govpn:size: 440 : 760 ", 440, 760},
+		{"govpn:size:440:640", 440, 640},
+		{"govpn:size: 440 : 640 ", 440, 640},
 		{"govpn:size:300:300", 300, 300},
 		{"govpn:size:1280:1000", 1280, 1000},
 	}
@@ -69,7 +69,7 @@ func TestParseSizeMessage(t *testing.T) {
 	}
 
 	invalid := []string{
-		"", "govpn:size:", "govpn:size:440", "govpn:size:440:760:1",
+		"", "govpn:size:", "govpn:size:440", "govpn:size:440:640:1",
 		"govpn:size:abc:540", "govpn:size:440:xyz", "govpn:size:-1:540",
 		"govpn:size:299:540", "govpn:size:1281:540",
 		"govpn:size:440:299", "govpn:size:440:1001", "govpn:size:0:0",
@@ -95,7 +95,7 @@ func TestHandleRawMessageSizeDispatch(t *testing.T) {
 	}
 
 	shell := &desktopShell{}
-	shell.handleRawMessage(nil, "govpn:size:440:760", nil)
+	shell.handleRawMessage(nil, "govpn:size:440:640", nil)
 	shell.handleRawMessage(nil, "govpn:size:440:540", nil)
 	// 非法尺寸、其它前缀都必须被忽略（nil window 下不会走真实 Wails 调用）。
 	shell.handleRawMessage(nil, "govpn:size:440:1001", nil)
@@ -103,7 +103,7 @@ func TestHandleRawMessageSizeDispatch(t *testing.T) {
 	shell.handleRawMessage(nil, "govpn:cred:cancel", nil)
 	shell.handleRawMessage(nil, "govpn:ui-connect", nil)
 
-	want := []sizeCall{{440, 760}, {440, 540}}
+	want := []sizeCall{{440, 640}, {440, 540}}
 	if !reflect.DeepEqual(calls, want) {
 		t.Fatalf("尺寸调整调用 = %v，期望 %v", calls, want)
 	}
@@ -118,6 +118,10 @@ func TestWindowSizeContract(t *testing.T) {
 	}
 	if loginWindowMinWidth > loginWindowWidth || loginWindowMinHeight > loginWindowHeight {
 		t.Fatal("登录窗最小尺寸不能大于初始尺寸")
+	}
+	// 精确守护常量本身（而不仅是校验范围）：防止把 loginExpandedHeight 改回 900 逃逸测试。
+	if loginExpandedHeight != 640 {
+		t.Fatalf("高级参数展开高度 loginExpandedHeight = %d，期望 640（与凭据弹窗一致）", loginExpandedHeight)
 	}
 	if _, _, ok := parseSizeMessage(fmt.Sprintf("govpn:size:%d:%d", loginWindowWidth, loginExpandedHeight)); !ok {
 		t.Fatal("高级参数展开尺寸应通过校验")

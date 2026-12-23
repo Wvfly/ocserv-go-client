@@ -876,8 +876,8 @@ func renderDialogHTMLWithWindow(prefs localPrefs, windowKind string) string {
 <style>
   :root{--bg:#F5F1E9;--card:#FDFBF6;--input:#F0EADF;--border:#E4DCCD;--text:#292524;--muted:#57534E;--faint:#8A8172}
   *{box-sizing:border-box}
-  html,body{margin:0;min-height:100%;background:var(--bg);color:var(--text);font-family:"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;font-size:13px}
-  .wrap{display:block;background:var(--bg);padding:14px 16px}
+  html,body{height:100%;margin:0;min-height:100%;overflow:hidden;background:var(--bg);color:var(--text);font-family:"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;font-size:13px}
+  .wrap{display:block;height:100%;overflow-y:auto;overscroll-behavior:contain;background:var(--bg);padding:14px 16px}
   .card{background:var(--card);border:1px solid var(--border);border-radius:6px;padding:16px 18px;width:100%;max-width:none;box-sizing:border-box}
   .head{display:flex;align-items:flex-start;gap:12px;margin-bottom:18px}
   .head svg{width:30px;height:30px;flex:none;margin-top:2px}
@@ -1078,15 +1078,15 @@ func renderDialogHTMLWithWindow(prefs localPrefs, windowKind string) string {
     }
   };
   applyTheme(currentTheme, false);
-  // 只有主窗口登录页会请求改变主窗口高度：折叠 440x540、展开 440x900
-  // （高级区新增 6 个 WS 控件后需要更高展开区，toggle 逻辑本身不变）。
+  // 只有主窗口登录页会请求改变主窗口高度：折叠 440x540、展开 440x640
+  // （展开高度与凭据弹窗一致，超出视口的内容由 .wrap 滚动容器承接）。
   // 凭据弹窗复用同一份 HTML，但不应改变背后的状态窗尺寸。
   if (document.body.getAttribute("data-window") === "main") {
     var advanced = document.getElementById("advanced");
     if (advanced) {
       advanced.addEventListener("toggle", function () {
         var w = 440;
-        var h = advanced.open ? 900 : 540;
+        var h = advanced.open ? 640 : 540;
         if (window._wails && typeof window._wails.invoke === "function") {
           window._wails.invoke("govpn:size:" + w + ":" + h);
         }

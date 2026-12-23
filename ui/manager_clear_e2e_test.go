@@ -17,8 +17,8 @@ import (
 
 // 与 desktop/credential/dialog_e2e_clear_test.go 的同名常量逐字对应。
 const (
-	wireClearAdvancedFields = `{"server":"vpn.example.com","username":"alice","cert_file":"","key_file":"","user_agent":"","ca_file":"","insecure":false,"mtu":0,"dtls":false,"dns":[],"no_auto_reconnect":false,"reconnect_initial_backoff":0,"reconnect_max_backoff":0,"reconnect_max_attempts":0,"websocket":false}`
-	wireFillAdvancedFields  = `{"server":"vpn.example.com","username":"alice","cert_file":"","key_file":"","user_agent":"","ca_file":"","insecure":true,"mtu":0,"dtls":false,"dns":["1.1.1.1"],"no_auto_reconnect":false,"reconnect_initial_backoff":0,"reconnect_max_backoff":0,"reconnect_max_attempts":0,"websocket":false}`
+	wireClearAdvancedFields = `{"server":"vpn.example.com","username":"alice","cert_file":"","key_file":"","user_agent":"","ca_file":"","insecure":false,"mtu":0,"dtls":false,"dns":[],"no_auto_reconnect":false,"reconnect_initial_backoff":0,"reconnect_max_backoff":0,"reconnect_max_attempts":0,"websocket":false,"alpn_mode":""}`
+	wireFillAdvancedFields  = `{"server":"vpn.example.com","username":"alice","cert_file":"","key_file":"","user_agent":"","ca_file":"","insecure":true,"mtu":0,"dtls":false,"dns":["1.1.1.1"],"no_auto_reconnect":false,"reconnect_initial_backoff":0,"reconnect_max_backoff":0,"reconnect_max_attempts":0,"websocket":false,"alpn_mode":""}`
 )
 
 // stickyManager 构造上一轮连过 WS 且带一整套自定义值的常驻后端，用于证明清空不是「沿用」。
@@ -39,6 +39,7 @@ func stickyManager(t *testing.T) (*Manager, *fakeSession) {
 	m.cfg.WSPath = "/saved/"
 	m.cfg.WSSubprotocol = "saved.v1"
 	m.cfg.WSFallback = false
+	m.cfg.ALPNMode = config.ALPNModeHTTP1
 	m.mu.Unlock()
 	return m, f
 }
@@ -81,7 +82,8 @@ func TestManagerClearAdvancedFieldsE2E(t *testing.T) {
 		req.NoAutoReconnect == nil || *req.NoAutoReconnect ||
 		req.UserAgent == nil || *req.UserAgent != "" ||
 		req.MTU == nil || *req.MTU != 0 ||
-		req.WebSocket == nil || *req.WebSocket {
+		req.WebSocket == nil || *req.WebSocket ||
+		req.ALPNMode == nil || *req.ALPNMode != "" {
 		t.Fatalf("清空 wire JSON 未正确解码为显式指针: %+v", req)
 	}
 
@@ -111,6 +113,9 @@ func TestManagerClearAdvancedFieldsE2E(t *testing.T) {
 		}
 		if got.WebSocket {
 			t.Errorf("%s.WebSocket 应为 false（WS 关闭时 session.go 不走 WS 承载）", name)
+		}
+		if got.ALPNMode != config.ALPNModeBrowser && got.ALPNMode != "" {
+			t.Errorf("%s.ALPNMode = %q, 期望显式空串（视为默认 browser）", name, got.ALPNMode)
 		}
 	}
 }
@@ -146,7 +151,7 @@ func TestManagerWebDirectDefaultsZeroRegression(t *testing.T) {
 		req.ReconnectInitialBackoff != nil || req.ReconnectMaxBackoff != nil ||
 		req.ReconnectMaxAttempts != nil || req.DNS != nil || req.WebSocket != nil ||
 		req.WSPath != nil || req.WSQuery != nil || req.WSSubprotocol != nil ||
-		req.WSPingInterval != nil || req.WSFallback != nil {
+		req.WSPingInterval != nil || req.WSFallback != nil || req.ALPNMode != nil {
 		t.Fatalf("Web 直连缺省键时所有高级参数指针应为 nil: %+v", req)
 	}
 

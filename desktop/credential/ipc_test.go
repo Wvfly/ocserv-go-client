@@ -102,7 +102,7 @@ func TestConnectBodyJSONTagsMatchContract(t *testing.T) {
 		"dtls", "dns", "no_auto_reconnect",
 		"reconnect_initial_backoff", "reconnect_max_backoff", "reconnect_max_attempts",
 		"websocket", "ws_path", "ws_query", "ws_subprotocol",
-		"ws_ping_interval", "ws_fallback",
+		"ws_ping_interval", "ws_fallback", "alpn_mode",
 	}
 	got := make(map[string]bool)
 	typ := reflect.TypeOf(connectBody{})

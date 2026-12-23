@@ -25,12 +25,20 @@ const dialTimeout = 15 * time.Second
 
 // BuildTLSConfig 依据 CLI 配置构造标准 tls.Config，处理 Insecure 与 CAFile。
 // 证书校验默认开启；仅当 --insecure 时跳过；--ca-file 优先加载自定义根证书（PEM）。
+//
+// ALPN 由 cfg.ALPNMode 控制：
+//   - config.ALPNModeHTTP1：设置 NextProtos=["http/1.1"]，供 Dial 识别并收敛 ALPN/ALPS；
+//   - config.ALPNModeBrowser / ""：不设 NextProtos，uTLS preset 原版 ALPN/ALPS 生效。
 func BuildTLSConfig(cfg *config.Config) (*tls.Config, error) {
 	tlsCfg := &tls.Config{
 		InsecureSkipVerify: cfg.Insecure, // #nosec G402 -- 由 --insecure 显式开启
 		MinVersion:         tls.VersionTLS12,
 		ServerName:         cfg.ServerName(),
-		NextProtos:         []string{"http/1.1"},
+	}
+	if cfg.ALPNMode == config.ALPNModeHTTP1 {
+		// 服务端套 CDN（如 Cloudflare 边缘选 h2）时，http.Transport 因自定义
+		// DialTLSContext 返回 *utls.UConn 只能说 HTTP/1.1，必须收敛 ALPN/ALPS。
+		tlsCfg.NextProtos = []string{"http/1.1"}
 	}
 	if cfg.CAFile != "" {
 		pem, err := os.ReadFile(cfg.CAFile)
@@ -76,6 +84,13 @@ func toUTLSConfig(tlsCfg *tls.Config, serverName string) *utls.Config {
 	return u
 }
 
+// isHTTP1ALPNConvergence 判断 tlsCfg 是否来自 ALPNMode=http1。
+// BuildTLSConfig 仅在 http1 模式设置单元素 NextProtos=["http/1.1"]，
+// 因此 Dial 无需修改签名即可沿用该模式标记（browser/"" 模式下 NextProtos 为 nil）。
+func isHTTP1ALPNConvergence(tlsCfg *tls.Config) bool {
+	return tlsCfg != nil && len(tlsCfg.NextProtos) == 1 && tlsCfg.NextProtos[0] == "http/1.1"
+}
+
 // Dial 建立一条带 uTLS 指纹的 TLS 连接。
 // addr 为 host:port；serverName 用于 SNI 与证书校验；profile 不能为 nil；tlsCfg 不能为 nil。
 func Dial(ctx context.Context, addr, serverName string, profile *FingerprintProfile, tlsCfg *tls.Config) (*utls.UConn, error) {
@@ -93,6 +108,7 @@ func Dial(ctx context.Context, addr, serverName string, profile *FingerprintProf
 	}
 
 	uconn := utls.UClient(raw, toUTLSConfig(tlsCfg, serverName), profile.ID)
+	// 仅在显式选择 ALPNMode=http1 时收敛 ALPN/ALPS：
 	// 浏览器指纹 preset 的 ALPNExtension 默认声明 ["h2","http/1.1"]（Chrome 120 等），
 	// 其 writeToUConn 会覆盖 ucfg.NextProtos；若服务端（如 Cloudflare 边缘）选中 h2，
 	// 而 http.Transport 因自定义 DialTLSContext 返回 *utls.UConn 只能说 HTTP/1.1，
@@ -100,16 +116,20 @@ func Dial(ctx context.Context, addr, serverName string, profile *FingerprintProf
 	// http/1.1，随后 HandshakeContext 内部再次 BuildHandshakeState 会重新应用扩展并
 	// 重编 ClientHello；不调用 ApplyPreset()，以免覆盖此处的修改。
 	// HelloGolang 无 ALPN/ALPS 扩展，遍历时安全跳过。
-	if err := uconn.BuildHandshakeState(); err != nil {
-		_ = raw.Close()
-		return nil, fmt.Errorf("%w: 构建 TLS 握手状态失败(profile=%s, sni=%s): %v", ErrNetwork, profile.Name, serverName, err)
-	}
-	for _, ext := range uconn.Extensions {
-		switch e := ext.(type) {
-		case *utls.ALPNExtension:
-			e.AlpnProtocols = []string{"http/1.1"}
-		case *utls.ApplicationSettingsExtension:
-			e.SupportedProtocols = []string{"http/1.1"}
+	// browser / "" 模式跳过整段，直接 HandshakeContext：uTLS 内部自动 BuildHandshakeState
+	// 应用 preset 原版 ALPN/ALPS，恢复浏览器原版指纹（JA4 h2）。
+	if isHTTP1ALPNConvergence(tlsCfg) {
+		if err := uconn.BuildHandshakeState(); err != nil {
+			_ = raw.Close()
+			return nil, fmt.Errorf("%w: 构建 TLS 握手状态失败(profile=%s, sni=%s): %v", ErrNetwork, profile.Name, serverName, err)
+		}
+		for _, ext := range uconn.Extensions {
+			switch e := ext.(type) {
+			case *utls.ALPNExtension:
+				e.AlpnProtocols = []string{"http/1.1"}
+			case *utls.ApplicationSettingsExtension:
+				e.SupportedProtocols = []string{"http/1.1"}
+			}
 		}
 	}
 	if err := uconn.HandshakeContext(ctx); err != nil {

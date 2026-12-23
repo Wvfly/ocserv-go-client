@@ -75,6 +75,9 @@ var (
 	flagWSSubprotocol  string
 	flagWSPingInterval int
 	flagWSFallback     bool
+
+	// flagALPN 控制 uTLS ClientHello 的 ALPN/ALPS 行为。
+	flagALPN string
 )
 
 // connectCmd 是 connect 子命令。
@@ -134,6 +137,8 @@ func init() {
 	f.StringVar(&flagWSSubprotocol, "ws-subprotocol", config.DefaultWSSubprotocol, "WebSocket 子协议/版本标识（默认 chat.v1）")
 	f.IntVar(&flagWSPingInterval, "ws-ping-interval", config.DefaultWSPingInterval, "WebSocket ping 间隔秒数（0..300，0=禁用，默认 25）")
 	f.BoolVar(&flagWSFallback, "ws-fallback", true, "WebSocket 握手失败时降级到传统 CSTP CONNECT（默认 true）")
+	f.StringVar(&flagALPN, "alpn", config.DefaultALPNMode,
+		"TLS ALPN/ALPS 模式：browser（保留浏览器原版指纹，默认）| http1（强制 http/1.1，适配服务端套 CDN）")
 }
 
 // reconnectRun / sessionConnect 是可注入的分流执行点：单测用 fake 断言"是否走了重连路径"，
@@ -239,6 +244,7 @@ func runConnect(cmd *cobra.Command, args []string) error {
 		flagReconnectMaxBackoff, flagReconnectMaxAttempts)
 	applyWSFlags(cfg, flagWebSocket, flagWSPath, flagWSQuery, flagWSSubprotocol,
 		flagWSPingInterval, flagWSFallback)
+	cfg.ALPNMode = flagALPN
 
 	if err := resolveToken(cfg, flagToken, flagTokenFile, os.Getenv); err != nil {
 		return err

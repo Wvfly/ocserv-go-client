@@ -379,6 +379,7 @@ sudo ./govpn connect -s ... -u alice --password-stdin \
 | `--cert` | 条件必填 | - | 客户端证书 PEM（cert 必填） |
 | `--key` | 条件必填 | - | 客户端私钥 PEM（cert 必填） |
 | `--fingerprint, -f` | 否 | chrome | TLS 指纹 profile：`chrome` / `firefox` |
+| `--alpn` | 否 | browser | TLS ALPN/ALPS 模式：`browser`（保留浏览器原版指纹，默认）/ `http1`（强制 `http/1.1`，适配服务端套 CDN） |
 | `--dtls` | 否 | 关闭 | 启用 DTLS 数据通道（失败自动回退 CSTP） |
 | `--ca-file` | 否 | 系统 CA | 自定义服务端 CA（PEM 优先） |
 | `--insecure` | 否 | 关闭 | 跳过服务端证书校验（不推荐） |

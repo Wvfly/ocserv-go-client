@@ -58,6 +58,9 @@ type Credentials struct {
 	WSPingInterval int    `json:"ws_ping_interval,omitempty"`
 	WSNoFallback   bool   `json:"ws_no_fallback,omitempty"`
 
+	// ALPNMode 是 TLS ALPN/ALPS 模式（browser 原版指纹 / http1 强制收敛）。
+	ALPNMode string `json:"alpn_mode,omitempty"`
+
 	// Theme 是用户本次选中的主题，仅供壳侧写入偏好，不参与连接请求。
 	Theme string `json:"theme,omitempty"`
 	// Remember 是「记住凭据（地址、用户名与密码）」勾选状态，仅供壳侧偏好持久化。
@@ -95,7 +98,7 @@ func validateCredentials(c Credentials) error {
 
 	fields := []string{
 		c.Password, c.Server, c.Username,
-		c.Auth, c.Fingerprint, c.RouteMode, c.UserAgent,
+		c.Auth, c.Fingerprint, c.RouteMode, c.UserAgent, c.ALPNMode,
 		c.CertFile, c.KeyFile, c.CAFile, c.Theme,
 		// WS 路径/查询串/子协议会进入 HTTP 升级请求，施加既有的长度与 NUL 校验。
 		c.WSPath, c.WSQuery, c.WSSubprotocol,

@@ -343,6 +343,9 @@ type localPrefs struct {
 	WSPingInterval int    `json:"ws_ping_interval,omitempty"`
 	WSNoFallback   bool   `json:"ws_no_fallback,omitempty"`
 
+	// ALPNMode 是 TLS ALPN/ALPS 模式偏好（browser / http1），空串表示默认 browser。
+	ALPNMode string `json:"alpn_mode,omitempty"`
+
 	// Remember 表示用户勾选了「记住凭据」：地址、用户名、密码会被加密持久化。
 	Remember bool `json:"remember,omitempty"`
 }
@@ -378,6 +381,9 @@ type connectBody struct {
 	WSSubprotocol  *string `json:"ws_subprotocol,omitempty"`
 	WSPingInterval *int    `json:"ws_ping_interval,omitempty"`
 	WSFallback     *bool   `json:"ws_fallback,omitempty"`
+
+	// ALPNMode 三态指针：无条件下发，空串视为默认 browser（让后端收敛回原版指纹）。
+	ALPNMode *string `json:"alpn_mode,omitempty"`
 }
 
 // firstNonEmpty 返回首个非空字符串，用于表单值回退到偏好值。
@@ -420,6 +426,7 @@ func fillFromPrefs(c *Credentials, _ localPrefs) {
 	c.WSPath = strings.TrimSpace(c.WSPath)
 	c.WSQuery = strings.TrimSpace(c.WSQuery)
 	c.WSSubprotocol = strings.TrimSpace(c.WSSubprotocol)
+	c.ALPNMode = strings.TrimSpace(c.ALPNMode)
 	c.Theme = normalizeTheme(c.Theme)
 }
 
@@ -465,6 +472,7 @@ func buildConnectBody(credentials Credentials, _ localPrefs) connectBody {
 		ReconnectMaxBackoff:     &credentials.ReconnectMaxBackoff,
 		ReconnectMaxAttempts:    &credentials.ReconnectMaxAttempts,
 		WebSocket:               &credentials.WebSocket,
+		ALPNMode:                &credentials.ALPNMode,
 	}
 	if credentials.WebSocket {
 		body.WSPath = trimmedPtr(credentials.WSPath)
@@ -522,7 +530,7 @@ func loadPrefs() localPrefs {
 	stringFields := []*string{
 		&prefs.Server, &prefs.Username, &prefs.RouteMode, &prefs.Auth, &prefs.Fingerprint,
 		&prefs.UserAgent, &prefs.CertFile, &prefs.KeyFile, &prefs.CAFile,
-		&prefs.WSPath, &prefs.WSQuery, &prefs.WSSubprotocol,
+		&prefs.WSPath, &prefs.WSQuery, &prefs.WSSubprotocol, &prefs.ALPNMode,
 	}
 	for _, field := range stringFields {
 		*field = strings.TrimSpace(*field)
@@ -707,6 +715,7 @@ var rememberedFields = map[string]func(Credentials) any{
 	"ws_ping_interval": func(c Credentials) any { return c.WSPingInterval },
 	// 反向字段：勾选「禁用降级」才持久化，未勾选删键 → 下次默认允许降级。
 	"ws_no_fallback": func(c Credentials) any { return c.WSNoFallback },
+	"alpn_mode":      func(c Credentials) any { return c.ALPNMode },
 }
 
 // applyRememberFields 把凭据里的非敏感字段以 JSON RawMessage 写入 stored。
@@ -807,6 +816,11 @@ func selected(value string, current string) string {
 	return ""
 }
 
+// selectedAttr 与 selected 同义，供新增选项以「当前值来自偏好、先转义再比较」的方式使用。
+func selectedAttr(value string, current string) string {
+	return selected(value, current)
+}
+
 // checkedAttr 生成勾选属性。
 func checkedAttr(checked bool) string {
 	if checked {
@@ -848,6 +862,12 @@ func renderDialogHTMLWithWindow(prefs localPrefs, windowKind string) string {
 		}
 	}
 	rememberChecked := checkedAttr(prefs.Remember)
+	// 空偏好视为默认 browser；来自偏好文件的值先做 HTML 转义再参与选中态渲染。
+	alpnCurrent := prefs.ALPNMode
+	if strings.TrimSpace(alpnCurrent) == "" {
+		alpnCurrent = config.DefaultALPNMode
+	}
+	alpnCurrent = html.EscapeString(alpnCurrent)
 	return `<!DOCTYPE html>
 <html lang="zh-CN" style="--accent:` + themeAccent(theme) + `">
 <head>
@@ -920,6 +940,10 @@ func renderDialogHTMLWithWindow(prefs localPrefs, windowKind string) string {
           <option value="global_exclude_lan"` + selected("global_exclude_lan", prefs.RouteMode) + `>全局排除局域网</option>
           <option value="global_exclude_custom"` + selected("global_exclude_custom", prefs.RouteMode) + `>全局排除自定义</option>
           <option value="custom"` + selected("custom", prefs.RouteMode) + `>自定义</option>
+        </select></label>
+        <label class="field full"><span class="label">TLS ALPN/ALPS 模式</span><select id="alpnMode" data-alpn-pref="` + alpnCurrent + `">
+          <option value="` + config.ALPNModeBrowser + `"` + selectedAttr(config.ALPNModeBrowser, alpnCurrent) + `>browser（保留浏览器原版指纹，默认）</option>
+          <option value="` + config.ALPNModeHTTP1 + `"` + selectedAttr(config.ALPNModeHTTP1, alpnCurrent) + `>http1（强制 http/1.1，适配服务端套 CDN）</option>
         </select></label>
         <label class="field"><span class="label">MTU</span><input id="mtu" type="number" min="0"` + inputTextCorrectionAttrs + ` value="` + intAttr(prefs.MTU) + `" placeholder="默认"></label>
         <label class="check"><input id="dtls" type="checkbox"` + checkedAttr(prefs.DTLS) + `><span>启用 DTLS</span></label>
@@ -1034,6 +1058,7 @@ func renderDialogHTMLWithWindow(prefs localPrefs, windowKind string) string {
       ws_subprotocol: val("wsSubprotocol"),
       ws_ping_interval: num("wsPingInterval"),
       ws_no_fallback: checked("wsNoFallback"),
+      alpn_mode: val("alpnMode"),
       theme: currentTheme
     });
   }

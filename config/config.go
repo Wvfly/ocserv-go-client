@@ -60,6 +60,14 @@ const (
 	DefaultWSPingInterval = 25
 	// MaxWSPingInterval 是 --ws-ping-interval 的允许上限（秒）。
 	MaxWSPingInterval = 300
+
+	// ---- TLS ALPN/ALPS 模式（可配置，默认 browser 原版指纹）----
+	// DefaultALPNMode 是默认的 ALPN/ALPS 模式：保留 uTLS 浏览器 preset 原版指纹。
+	DefaultALPNMode = ALPNModeBrowser
+	// ALPNModeBrowser 保留浏览器 preset 原版 ALPN/ALPS（Chrome 120: ALPN=[h2,http/1.1] + ALPS=[h2]）。
+	ALPNModeBrowser = "browser"
+	// ALPNModeHTTP1 把 ALPN/ALPS 统一收敛到 ["http/1.1"]，用于服务端套 CDN（如 Cloudflare 边缘选 h2）场景。
+	ALPNModeHTTP1 = "http1"
 )
 
 // 路由策略字符串常量。config 层不 import policy（保持底座依赖方向单向），
@@ -127,6 +135,11 @@ type Config struct {
 	WSSubprotocol  string
 	WSPingInterval int
 	WSFallback     bool
+
+	// ALPNMode 控制 uTLS ClientHello 的 ALPN/ALPS 行为：
+	// "" / "browser" 保留浏览器 preset 原版指纹；"http1" 统一收敛到 ["http/1.1"]（服务端套 CDN 场景）。
+	// 零值 "" 视为默认 browser，保证直接构造 Config{} 的历史调用方零回归。
+	ALPNMode string
 }
 
 // WSEffectiveConfig 是 WebSocket 配置的有效值视图（已应用默认回退）。
@@ -209,6 +222,7 @@ func Default() *Config {
 		WSSubprotocol:  DefaultWSSubprotocol,
 		WSPingInterval: DefaultWSPingInterval,
 		WSFallback:     true,
+		ALPNMode:       DefaultALPNMode,
 	}
 }
 
@@ -417,6 +431,13 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("参数校验: --ws-ping-interval 必须在 0..%d 之间，当前为 %d", MaxWSPingInterval, we.PingInterval)
 		}
 	}
+
+	// ---- ALPN/ALPS 模式校验（严格小写，与 tlsutil 判定一致；空串视为默认 browser）----
+	switch c.ALPNMode {
+	case "", ALPNModeBrowser, ALPNModeHTTP1:
+	default:
+		return fmt.Errorf("参数校验: 不支持的 --alpn %q（仅支持 browser/http1）", c.ALPNMode)
+	}
 	return nil
 }
 
@@ -487,11 +508,11 @@ func (c *Config) Redacted() string {
 	we := c.WSEffective()
 	// DNS 为 IP 地址，非敏感信息，允许进入脱敏摘要（密码/token 仍只输出占位符）。
 	dnsList := "[" + strings.Join(c.DNS, ",") + "]"
-	return fmt.Sprintf("server=%s auth=%s username=%s password=%s cert=%s key=%s fingerprint=%s dtls=%t insecure=%t ca=%s mtu=%d ua=%s daemon=%t web=%t listen=%s port=%d route_mode=%s token=%s token_file=%s log_file=%s reconnect_enabled=%t reconnect_initial_backoff=%d reconnect_max_backoff=%d reconnect_max_attempts=%d dns=%s websocket=%t ws_path=%s ws_query=%s ws_subprotocol=%s ws_ping_interval=%d ws_fallback=%t",
+	return fmt.Sprintf("server=%s auth=%s username=%s password=%s cert=%s key=%s fingerprint=%s dtls=%t insecure=%t ca=%s mtu=%d ua=%s daemon=%t web=%t listen=%s port=%d route_mode=%s token=%s token_file=%s log_file=%s reconnect_enabled=%t reconnect_initial_backoff=%d reconnect_max_backoff=%d reconnect_max_attempts=%d dns=%s websocket=%t ws_path=%s ws_query=%s ws_subprotocol=%s ws_ping_interval=%d ws_fallback=%t alpn_mode=%s",
 		c.ServerAddr(), c.Auth, c.Username, pwd, c.CertFile, c.KeyFile, c.Fingerprint, c.DTLS, c.Insecure, c.CAFile, c.MTU, c.EffectiveUserAgent(),
 		c.Daemon, c.Web, wc.Listen, wc.Port, wc.RouteMode, token, c.TokenFile, c.LogFile,
 		rc.Enabled, rc.InitialBackoff, rc.MaxBackoff, rc.MaxAttempts, dnsList,
-		c.WebSocket, we.Path, we.Query, we.Subprotocol, we.PingInterval, we.Fallback)
+		c.WebSocket, we.Path, we.Query, we.Subprotocol, we.PingInterval, we.Fallback, c.ALPNMode)
 }
 
 // RedactedClone 返回配置的深拷贝（值语义），其中 Password 与 Token 已清空，

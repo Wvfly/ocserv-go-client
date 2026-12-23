@@ -30,6 +30,7 @@ func BuildTLSConfig(cfg *config.Config) (*tls.Config, error) {
 		InsecureSkipVerify: cfg.Insecure, // #nosec G402 -- 由 --insecure 显式开启
 		MinVersion:         tls.VersionTLS12,
 		ServerName:         cfg.ServerName(),
+		NextProtos:         []string{"http/1.1"},
 	}
 	if cfg.CAFile != "" {
 		pem, err := os.ReadFile(cfg.CAFile)
@@ -92,6 +93,25 @@ func Dial(ctx context.Context, addr, serverName string, profile *FingerprintProf
 	}
 
 	uconn := utls.UClient(raw, toUTLSConfig(tlsCfg, serverName), profile.ID)
+	// 浏览器指纹 preset 的 ALPNExtension 默认声明 ["h2","http/1.1"]（Chrome 120 等），
+	// 其 writeToUConn 会覆盖 ucfg.NextProtos；若服务端（如 Cloudflare 边缘）选中 h2，
+	// 而 http.Transport 因自定义 DialTLSContext 返回 *utls.UConn 只能说 HTTP/1.1，
+	// 就会报 "malformed HTTP response"。这里在构建握手状态后把 ALPN 与 ALPS 统一收敛到
+	// http/1.1，随后 HandshakeContext 内部再次 BuildHandshakeState 会重新应用扩展并
+	// 重编 ClientHello；不调用 ApplyPreset()，以免覆盖此处的修改。
+	// HelloGolang 无 ALPN/ALPS 扩展，遍历时安全跳过。
+	if err := uconn.BuildHandshakeState(); err != nil {
+		_ = raw.Close()
+		return nil, fmt.Errorf("%w: 构建 TLS 握手状态失败(profile=%s, sni=%s): %v", ErrNetwork, profile.Name, serverName, err)
+	}
+	for _, ext := range uconn.Extensions {
+		switch e := ext.(type) {
+		case *utls.ALPNExtension:
+			e.AlpnProtocols = []string{"http/1.1"}
+		case *utls.ApplicationSettingsExtension:
+			e.SupportedProtocols = []string{"http/1.1"}
+		}
+	}
 	if err := uconn.HandshakeContext(ctx); err != nil {
 		_ = raw.Close()
 		return nil, fmt.Errorf("%w: TLS 握手失败(profile=%s, sni=%s): %v", ErrNetwork, profile.Name, serverName, err)

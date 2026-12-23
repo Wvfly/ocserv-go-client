@@ -12,9 +12,10 @@ import (
 	"github.com/govpn/ocserv-go-client/config"
 )
 
-// TestBuildConnectBodyWSDisabledOmitsAllWSKeys 守护零回归铁律：
-// WebSocket 未勾选时，即使结构体里残留 WS 值，REST body 也不得出现任何 ws_* 键。
-func TestBuildConnectBodyWSDisabledOmitsAllWSKeys(t *testing.T) {
+// TestBuildConnectBodyWSDisabledSendsExplicitFalseOmitsDetails 守护本次修复的核心：
+// 取消勾选时开关键必须显式下发 &false（让后端关闭上一轮粘住的 WS=true），
+// 但 ws_* 详细键仍不得出现，保持「未启用 WS 时零回归」铁律。
+func TestBuildConnectBodyWSDisabledSendsExplicitFalseOmitsDetails(t *testing.T) {
 	credentials := Credentials{
 		Server:         "vpn.example.com",
 		WebSocket:      false,
@@ -29,8 +30,11 @@ func TestBuildConnectBodyWSDisabledOmitsAllWSKeys(t *testing.T) {
 		WSPingInterval: 30, WSNoFallback: true,
 	}
 	body := buildConnectBody(credentials, prefs)
-	if body.WebSocket || body.WSPingInterval != nil || body.WSFallback != nil {
-		t.Fatalf("WS 关闭时 body 的 WS 字段必须为零值/nil: %+v", body)
+	if body.WebSocket == nil || *body.WebSocket {
+		t.Fatalf("WS 关闭时 body.WebSocket 应为 &false，实际 %v", body.WebSocket)
+	}
+	if body.WSPingInterval != nil || body.WSFallback != nil {
+		t.Fatalf("WS 关闭时详细指针字段必须为 nil: %+v", body)
 	}
 	raw, err := json.Marshal(body)
 	if err != nil {
@@ -40,9 +44,12 @@ func TestBuildConnectBodyWSDisabledOmitsAllWSKeys(t *testing.T) {
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatalf("解析 body 失败: %v", err)
 	}
+	if got := string(decoded["websocket"]); got != "false" {
+		t.Errorf("body.websocket = %s, 期望 false（&false 不应被 omitempty 省略）: %s", got, raw)
+	}
 	for key := range decoded {
-		if key == "websocket" || strings.HasPrefix(key, "ws_") {
-			t.Errorf("WS 关闭时 body 不应出现键 %q: %s", key, raw)
+		if strings.HasPrefix(key, "ws_") {
+			t.Errorf("WS 关闭时 body 不应出现详细键 %q: %s", key, raw)
 		}
 	}
 	if got := string(decoded["server"]); got != `"vpn.example.com"` {
@@ -53,8 +60,9 @@ func TestBuildConnectBodyWSDisabledOmitsAllWSKeys(t *testing.T) {
 	}
 }
 
-// TestBuildConnectBodyWSEnabledMatrix 覆盖 WS 启用时的表单优先、偏好回退、
+// TestBuildConnectBodyWSEnabledMatrix 覆盖 WS 启用时的表单值下发、
 // 显式 0 心跳与 ws_no_fallback → ws_fallback 的取反转换。
+// 登录页已用 prefs 渲染表单初值，buildConnectBody 只取表单值不再回退偏好。
 func TestBuildConnectBodyWSEnabledMatrix(t *testing.T) {
 	cases := []struct {
 		name         string
@@ -80,8 +88,11 @@ func TestBuildConnectBodyWSEnabledMatrix(t *testing.T) {
 			wantPing: 10, wantFallback: false,
 		},
 		{
-			name:        "偏好回退且默认允许降级",
-			credentials: Credentials{WebSocket: true},
+			name: "表单携带偏好渲染值且默认允许降级",
+			credentials: Credentials{
+				WebSocket: true, WSPath: "/prefs/", WSQuery: "prefs=1",
+				WSSubprotocol: "prefs.v1", WSPingInterval: 30,
+			},
 			prefs: localPrefs{
 				WSPath: "/prefs/", WSQuery: "prefs=1", WSSubprotocol: "prefs.v1", WSPingInterval: 30,
 			},
@@ -96,12 +107,12 @@ func TestBuildConnectBodyWSEnabledMatrix(t *testing.T) {
 			wantPing: 0, wantFallback: true,
 		},
 		{
-			name:         "偏好里的禁用降级经 fillFromPrefs 生效",
-			credentials:  Credentials{WebSocket: true},
+			name:         "取消勾选禁用降级经 fillFromPrefs 不被复活",
+			credentials:  Credentials{WebSocket: true, WSNoFallback: false},
 			prefs:        localPrefs{WSNoFallback: true},
 			fillFromPref: true,
 			wantPath:     "", wantQuery: "", wantSub: "",
-			wantPing: 0, wantFallback: false,
+			wantPing: 0, wantFallback: true,
 		},
 	}
 	for _, tc := range cases {
@@ -111,11 +122,13 @@ func TestBuildConnectBodyWSEnabledMatrix(t *testing.T) {
 				fillFromPrefs(&credentials, tc.prefs)
 			}
 			body := buildConnectBody(credentials, tc.prefs)
-			if !body.WebSocket {
-				t.Error("WS 启用时 body.websocket 应为 true")
+			if body.WebSocket == nil || !*body.WebSocket {
+				t.Error("WS 启用时 body.websocket 应为 &true")
 			}
-			if body.WSPath != tc.wantPath || body.WSQuery != tc.wantQuery || body.WSSubprotocol != tc.wantSub {
-				t.Errorf("WS 字符串参数 = (%q,%q,%q), 期望 (%q,%q,%q)",
+			if body.WSPath == nil || *body.WSPath != tc.wantPath ||
+				body.WSQuery == nil || *body.WSQuery != tc.wantQuery ||
+				body.WSSubprotocol == nil || *body.WSSubprotocol != tc.wantSub {
+				t.Errorf("WS 字符串参数 = (%v,%v,%v), 期望 (%q,%q,%q)",
 					body.WSPath, body.WSQuery, body.WSSubprotocol, tc.wantPath, tc.wantQuery, tc.wantSub)
 			}
 			if body.WSPingInterval == nil || *body.WSPingInterval != tc.wantPing {
@@ -152,7 +165,8 @@ func TestBuildConnectBodyWSEnabledMatrix(t *testing.T) {
 	}
 }
 
-// TestFillFromPrefsWSFallback 验证 WS 六个字段的偏好回退与现有高级参数同构。
+// TestFillFromPrefsWSFallback 验证 fillFromPrefs 只做 trim 规范化：
+// 所有 WS 字段（含详细字符串/数字参数与两个勾选）都不再从 prefs 回填。
 func TestFillFromPrefsWSFallback(t *testing.T) {
 	credentials := Credentials{
 		WSPath: "/form/", WSPingInterval: 12,
@@ -162,14 +176,17 @@ func TestFillFromPrefsWSFallback(t *testing.T) {
 		WSSubprotocol: "prefs.v1", WSPingInterval: 30, WSNoFallback: true,
 	}
 	fillFromPrefs(&credentials, prefs)
-	if !credentials.WebSocket || !credentials.WSNoFallback {
-		t.Errorf("WS 布尔偏好未回填: %+v", credentials)
+	if credentials.WebSocket {
+		t.Errorf("未勾选的 WS 开关不应被记住偏好回填为 true: %+v", credentials)
+	}
+	if credentials.WSNoFallback {
+		t.Errorf("取消勾选的 WSNoFallback 不应被记住偏好回填为 true: %+v", credentials)
 	}
 	if credentials.WSPath != "/form/" {
 		t.Errorf("表单 WSPath 应优先: %q", credentials.WSPath)
 	}
-	if credentials.WSQuery != "prefs=1" || credentials.WSSubprotocol != "prefs.v1" {
-		t.Errorf("WS 字符串偏好未回填: %+v", credentials)
+	if credentials.WSQuery != "" || credentials.WSSubprotocol != "" {
+		t.Errorf("空 WS 字符串字段不应从偏好回填: %+v", credentials)
 	}
 	if credentials.WSPingInterval != 12 {
 		t.Errorf("表单 WSPingInterval 应优先: %d", credentials.WSPingInterval)
@@ -177,8 +194,47 @@ func TestFillFromPrefsWSFallback(t *testing.T) {
 
 	blank := Credentials{}
 	fillFromPrefs(&blank, prefs)
-	if blank.WSPath != "/prefs/" || blank.WSPingInterval != 30 || !blank.WebSocket {
-		t.Errorf("全空表单应完全采用偏好: %+v", blank)
+	if blank.WSPath != "" || blank.WSQuery != "" || blank.WSSubprotocol != "" || blank.WSPingInterval != 0 {
+		t.Errorf("全空表单的 WS 详细参数不应从偏好回填: %+v", blank)
+	}
+	if blank.WebSocket || blank.WSNoFallback {
+		t.Errorf("即使表单全空，WS 开关也不应从 prefs 回填: %+v", blank)
+	}
+}
+
+// TestFillFromPrefsUncheckedWSNotResurrected 是本次 bug 的直接回归守护：
+// 用户曾勾选 WS 并点了「记住凭据」，本次明确取消勾选；fillFromPrefs 不得把
+// c.WebSocket 从 false OR 回 true，否则后端会一直停在 WebSocket 模式。
+func TestFillFromPrefsUncheckedWSNotResurrected(t *testing.T) {
+	prefs := localPrefs{
+		WebSocket: true, WSPath: "/saved/", WSQuery: "saved=1",
+		WSSubprotocol: "saved.v1", WSPingInterval: 30, WSNoFallback: true,
+	}
+	// 模拟登录框：checkbox 未勾选 → payload 里 websocket=false。
+	credentials := Credentials{Password: "pw", Server: "vpn.example.com", WebSocket: false}
+	fillFromPrefs(&credentials, prefs)
+	if credentials.WebSocket {
+		t.Fatalf("取消勾选后 fillFromPrefs 不应把 WS 开关改回 true: %+v", credentials)
+	}
+	body := buildConnectBody(credentials, prefs)
+	if body.WebSocket == nil || *body.WebSocket {
+		t.Fatalf("取消勾选后 REST body 应显式下发 &false: %v", body.WebSocket)
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("序列化 body 失败: %v", err)
+	}
+	var decoded map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("解析 body 失败: %v", err)
+	}
+	if got := string(decoded["websocket"]); got != "false" {
+		t.Errorf("body.websocket = %s, 期望 false: %s", got, raw)
+	}
+	for key := range decoded {
+		if strings.HasPrefix(key, "ws_") {
+			t.Errorf("取消勾选后不应下发详细键 %q: %s", key, raw)
+		}
 	}
 }
 

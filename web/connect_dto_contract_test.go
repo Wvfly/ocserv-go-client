@@ -57,10 +57,27 @@ func TestConnectRequestDTOAdvancedFieldContract(t *testing.T) {
 	if len(want) != 17 {
 		t.Fatalf("守护字段数应为 17，实际 %d", len(want))
 	}
-	// 指针语义：nil=未指定；&0 / &false=显式关闭，必须能被 omitempty 正常下发。
+	// 三态指针语义：nil=未指定；非 nil=用户明确值（含空串/空列表/0/false），
+	// 必须能被 omitempty 正常下发，否则清空字段会被吞掉并粘住上一轮配置。
 	for field, wantKind := range map[string]reflect.Kind{
-		"WSPingInterval": reflect.Pointer,
-		"WSFallback":     reflect.Pointer,
+		"DTLS":                    reflect.Pointer,
+		"CertFile":                reflect.Pointer,
+		"KeyFile":                 reflect.Pointer,
+		"UserAgent":               reflect.Pointer,
+		"CAFile":                  reflect.Pointer,
+		"Insecure":                reflect.Pointer,
+		"MTU":                     reflect.Pointer,
+		"NoAutoReconnect":         reflect.Pointer,
+		"ReconnectInitialBackoff": reflect.Pointer,
+		"ReconnectMaxBackoff":     reflect.Pointer,
+		"ReconnectMaxAttempts":    reflect.Pointer,
+		"DNS":                     reflect.Pointer,
+		"WebSocket":               reflect.Pointer,
+		"WSPath":                  reflect.Pointer,
+		"WSQuery":                 reflect.Pointer,
+		"WSSubprotocol":           reflect.Pointer,
+		"WSPingInterval":          reflect.Pointer,
+		"WSFallback":              reflect.Pointer,
 	} {
 		f, ok := typ.FieldByName(field)
 		if !ok {

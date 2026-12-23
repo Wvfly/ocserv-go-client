@@ -5,9 +5,11 @@ package ui
 // 本文件只新增测试，不改动任何源码。
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/govpn/ocserv-go-client/config"
 	"github.com/govpn/ocserv-go-client/model"
@@ -17,13 +19,13 @@ import (
 // 用来独立证明"壳侧 body 序列化结果"能被 REST 层无损解码为 DTO。
 // （desktop 是独立 module，主 module 测试不能反向 import 它，故在此复刻 tag。）
 type qaConnectBody struct {
-	Server         string `json:"server,omitempty"`
-	WebSocket      bool   `json:"websocket,omitempty"`
-	WSPath         string `json:"ws_path,omitempty"`
-	WSQuery        string `json:"ws_query,omitempty"`
-	WSSubprotocol  string `json:"ws_subprotocol,omitempty"`
-	WSPingInterval *int   `json:"ws_ping_interval,omitempty"`
-	WSFallback     *bool  `json:"ws_fallback,omitempty"`
+	Server         string  `json:"server,omitempty"`
+	WebSocket      *bool   `json:"websocket,omitempty"`
+	WSPath         *string `json:"ws_path,omitempty"`
+	WSQuery        *string `json:"ws_query,omitempty"`
+	WSSubprotocol  *string `json:"ws_subprotocol,omitempty"`
+	WSPingInterval *int    `json:"ws_ping_interval,omitempty"`
+	WSFallback     *bool   `json:"ws_fallback,omitempty"`
 }
 
 // TestQAExplicitFalseZeroPenetrateBodyDTOConfig 端到端守护指针动机：
@@ -33,10 +35,10 @@ func TestQAExplicitFalseZeroPenetrateBodyDTOConfig(t *testing.T) {
 	ping, fallback := 0, false
 	body := qaConnectBody{
 		Server:         "vpn.example.com",
-		WebSocket:      true,
-		WSPath:         "/socket.io/",
-		WSQuery:        "EIO=4&transport=websocket",
-		WSSubprotocol:  "chat.v1",
+		WebSocket:      ptrOf(true),
+		WSPath:         ptrOf("/socket.io/"),
+		WSQuery:        ptrOf("EIO=4&transport=websocket"),
+		WSSubprotocol:  ptrOf("chat.v1"),
 		WSPingInterval: &ping,
 		WSFallback:     &fallback,
 	}
@@ -44,10 +46,13 @@ func TestQAExplicitFalseZeroPenetrateBodyDTOConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("序列化 body 失败: %v", err)
 	}
-	// 第 1 层：body JSON 必带 false / 0（omitempty 对指针判 nil，不省略）。
+	// 第 1 层：body JSON 必带 true / false / 0（omitempty 对指针判 nil，不省略）。
 	var wire map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &wire); err != nil {
 		t.Fatalf("解析 body JSON 失败: %v", err)
+	}
+	if got := string(wire["websocket"]); got != "true" {
+		t.Errorf("body JSON websocket = %s, 期望 true", got)
 	}
 	if got := string(wire["ws_fallback"]); got != "false" {
 		t.Errorf("body JSON ws_fallback = %s, 期望 false", got)
@@ -99,7 +104,7 @@ func TestQAZeroRegressionBodyWithoutWSKeysToConfig(t *testing.T) {
 	if err := json.Unmarshal(raw, &req); err != nil {
 		t.Fatalf("解码 DTO 失败: %v", err)
 	}
-	if req.WebSocket || req.WSPingInterval != nil || req.WSFallback != nil {
+	if req.WebSocket != nil || req.WSPingInterval != nil || req.WSFallback != nil {
 		t.Fatalf("零回归 DTO 的 WS 字段应为零值/nil: %+v", req)
 	}
 	cfg := connectWithWSRequest(t, req)
@@ -142,5 +147,67 @@ func TestQADTOBodyNoCredentialLeak(t *testing.T) {
 	// 本次需求关心的 WS 值仍在。
 	if req.WSFallback == nil || *req.WSFallback || req.WSPingInterval == nil || *req.WSPingInterval != 0 {
 		t.Errorf("未知字段容忍不应影响 WS 显式值: %+v", req)
+	}
+}
+
+// TestQAUncheckedWebsocketKeyPenetratesStickyConfig 独立回归守护完整链路：
+// 桌面壳取消勾选 → body 带 websocket:false → DTO 解码为 &false → Manager
+// 覆盖上一轮粘住的 WS=true → 会话配置切回非 WS。
+// 任一环节把 false 当「未指定」都会让本测试失败。
+func TestQAUncheckedWebsocketKeyPenetratesStickyConfig(t *testing.T) {
+	off := false
+	body := qaConnectBody{Server: "vpn.example.com", WebSocket: &off}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("序列化 body 失败: %v", err)
+	}
+	var wire map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		t.Fatalf("解析 body JSON 失败: %v", err)
+	}
+	if got := string(wire["websocket"]); got != "false" {
+		t.Fatalf("body JSON websocket = %s, 期望 false: %s", got, raw)
+	}
+	for key := range wire {
+		if strings.HasPrefix(key, "ws_") {
+			t.Errorf("取消勾选后不应出现详细键 %q: %s", key, raw)
+		}
+	}
+	var req model.ConnectRequestDTO
+	if err := json.Unmarshal(raw, &req); err != nil {
+		t.Fatalf("解码 DTO 失败: %v", err)
+	}
+	if req.WebSocket == nil || *req.WebSocket {
+		t.Fatalf("DTO.WebSocket 应为 &false, 实际 %v", req.WebSocket)
+	}
+
+	// 模拟常驻后端上一轮用 WS 连过：m.cfg.WebSocket 已经粘在 true。
+	m, f := newTestManager(t)
+	m.mu.Lock()
+	m.cfg.WebSocket = true
+	m.mu.Unlock()
+
+	block := make(chan struct{})
+	f.block = block
+	defer func() {
+		select {
+		case <-block:
+		default:
+			close(block)
+		}
+	}()
+	got := m.Connect(context.Background(), req)
+	if got.Status != "accepted" {
+		t.Fatalf("连接结果 = %+v", got)
+	}
+	waitPhase(t, m, PhaseConnected, time.Second)
+	if cfg := f.lastConfig(); cfg.WebSocket {
+		t.Error("显式 &false 必须覆盖粘住的 WS=true")
+	}
+	m.mu.Lock()
+	sticky := m.cfg.WebSocket
+	m.mu.Unlock()
+	if sticky {
+		t.Error("m.cfg.WebSocket 应被显式 &false 重置")
 	}
 }

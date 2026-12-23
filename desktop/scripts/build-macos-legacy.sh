@@ -19,6 +19,8 @@
 #     x/tools v0.26.0、x/mod v0.19.0、x/net v0.30.0、x/text v0.16.0
 #       （仅构建期/CLI 代码生成与传递依赖，不链入 govpn-desktop；
 #         版本取本机 module cache 已有的 1.22 兼容版，便于离线复现）
+#     coder/websocket v1.8.12（Wails pkg/application 的传递依赖；v1.8.14 要求
+#       go>=1.23，Go 1.22.5 会拒绝，故降到 go 1.19 兼容的 v1.8.12）
 #   这 4 个构建期依赖的版本号与另一份验证配方（x/tools v0.28.0 / x/mod v0.22.0 /
 #   x/net v0.33.0 / x/text v0.21.0）不同，但同为 Go 1.22 兼容的等价降级集，
 #   不影响交付二进制。如果照抄只改两个 .go 文件的“精简配方”，会在这一步失败。
@@ -175,12 +177,47 @@ else
 fi
 BUILD_DIR="${WORK_DIR}/desktop"
 WAILS_DIR="${WORK_DIR}/wails"
+# WS 分支起 desktop/credential/dialog.go import 了主 module 的 config 包；
+# desktop go.mod 的 `replace => ../` 在临时目录里指向 WORK_DIR 根，故须把主
+# module 源码也复制进 WORK_DIR/main，并在步骤 4 把 replace 重定向到它。
+MAIN_DIR="${WORK_DIR}/main"
 
-mkdir -p "${BUILD_DIR}"
-cp -R "${DESKTOP_DIR}/." "${BUILD_DIR}/"
-# 临时副本里不需要大体积二进制与验证产物，去掉以加快复制。
-rm -rf "${BUILD_DIR}/dist" "${BUILD_DIR}/_verify_tmp" "${BUILD_DIR}/build" "${BUILD_DIR}/bin"
-rm -f "${BUILD_DIR}"/govpn-desktop-darwin-* "${BUILD_DIR}"/*.exe
+# 精确复制两份源码，直接排除 .git / dist / build 等大体积产物；
+# 避免「全量复制再批量 rm -rf」触发环境的批量删除保护，同时加快构建。
+"${PYTHON_BIN}" - \
+  "$(to_native "${DESKTOP_DIR}")" "$(to_native "${BUILD_DIR}")" \
+  "$(to_native "${REPO_DIR}")" "$(to_native "${MAIN_DIR}")" <<'PY'
+import os
+import shutil
+import sys
+
+src_desktop, dst_desktop, src_repo, dst_main = sys.argv[1:5]
+EXCLUDE_DIRS = {
+    ".git", "dist", "build", "desktop", "bin", "deliverables",
+    "_verify_tmp", "node_modules", ".workbuddy",
+}
+
+def copy_filtered(src, dst):
+    src_norm = os.path.normcase(os.path.normpath(src))
+
+    def ignore(directory, names):
+        if os.path.normcase(os.path.normpath(directory)) != src_norm:
+            return []
+        return [
+            name for name in names
+            if name in EXCLUDE_DIRS
+            or name.endswith(".exe")
+            or name.endswith(".syso")
+            or name == "govpn"
+            or name.startswith("govpn-desktop-darwin-")
+        ]
+
+    shutil.copytree(src, dst, ignore=ignore, dirs_exist_ok=True)
+
+copy_filtered(src_desktop, dst_desktop)
+copy_filtered(src_repo, dst_main)
+PY
+[ -f "${MAIN_DIR}/go.mod" ] || fail "主 module 源码未正确复制到临时工作区：${MAIN_DIR}/go.mod"
 
 # ------------------------------------ 3/9 patched Wails + purego 源码
 log "[3/9] 复制并 patch Wails ${WAILS_VERSION} + purego ${PUREGO_VERSION}（共 3 处补丁）"
@@ -189,9 +226,11 @@ PUREGO_DIR="${WORK_DIR}/purego"
 # Windows 下把本地 replace 路径转成 Go 能识别的形式（cygpath -m 产出正斜杠盘符路径）。
 WAILS_DIR_FOR_GO="${WAILS_DIR}"
 PUREGO_DIR_FOR_GO="${PUREGO_DIR}"
+MAIN_DIR_FOR_GO="${MAIN_DIR}"
 if command -v cygpath >/dev/null 2>&1; then
   WAILS_DIR_FOR_GO="$(cygpath -m "${WAILS_DIR}")"
   PUREGO_DIR_FOR_GO="$(cygpath -m "${PUREGO_DIR}")"
+  MAIN_DIR_FOR_GO="$(cygpath -m "${MAIN_DIR}")"
 fi
 
 mkdir -p "${WAILS_DIR}"
@@ -208,6 +247,7 @@ chmod -R u+w "${WAILS_DIR}"
     -require=golang.org/x/mod@v0.19.0 \
     -require=golang.org/x/net@v0.30.0 \
     -require=golang.org/x/text@v0.16.0 \
+    -require=github.com/coder/websocket@v1.8.12 \
     -replace="github.com/ebitengine/purego=${PUREGO_DIR_FOR_GO}"
 )
 cp "${PATCH_DIR}/request_tracker.go" "${WAILS_DIR}/internal/assetserver/webview/request_tracker.go"
@@ -238,8 +278,10 @@ log "[4/9] 临时副本 go.mod 降级并 replace 到本地 patched Wails + patch
     -require=github.com/ebitengine/purego@${PUREGO_VERSION} \
     -require=golang.org/x/sys@v0.30.0 \
     -require=golang.org/x/term@v0.27.0 \
+    -require=github.com/coder/websocket@v1.8.12 \
     -replace="github.com/wailsapp/wails/v3=${WAILS_DIR_FOR_GO}" \
-    -replace="github.com/ebitengine/purego=${PUREGO_DIR_FOR_GO}"
+    -replace="github.com/ebitengine/purego=${PUREGO_DIR_FOR_GO}" \
+    -replace="github.com/govpn/ocserv-go-client=${MAIN_DIR_FOR_GO}"
 )
 
 # patch 生效证据 2：两个临时 go.mod 都必须含有指向同一份 patched purego 的 replace。

@@ -14,7 +14,8 @@ import (
 // fresh 用户未勾选 WS，但 HTML 已把 config.Default* 预填进 wsPath/wsQuery/
 // wsSubprotocol/wsPingInterval 输入框，payload() 会原样带回这些默认值。
 // 此时即便 Credentials 里残留这些 WS 字符串/数字，只要 WebSocket 未勾选，
-// REST body 就不得出现任何 ws_* / websocket 键，也不得出现 password。
+// REST body 必须显式带 websocket:false（供后端关闭上一轮 WS），
+// 但不得出现任何 ws_* 详细键，也不得出现 password。
 func TestQAZeroRegressionRealisticFreshUser(t *testing.T) {
 	creds := Credentials{
 		Password:       "super-secret-pw",
@@ -43,9 +44,12 @@ func TestQAZeroRegressionRealisticFreshUser(t *testing.T) {
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatalf("解析 body 失败: %v", err)
 	}
+	if got := string(decoded["websocket"]); got != "false" {
+		t.Errorf("取消勾选时 body.websocket = %s, 期望 false: %s", got, rawStr)
+	}
 	for key := range decoded {
-		if key == "websocket" || strings.HasPrefix(key, "ws_") {
-			t.Errorf("WS 关闭时 body 不应出现键 %q: %s", key, rawStr)
+		if strings.HasPrefix(key, "ws_") {
+			t.Errorf("WS 关闭时 body 不应出现详细键 %q: %s", key, rawStr)
 		}
 	}
 	if got := string(decoded["server"]); got != `"vpn.example.com"` {
@@ -55,7 +59,8 @@ func TestQAZeroRegressionRealisticFreshUser(t *testing.T) {
 
 // TestQAZeroRegressionWithRememberedWSPrefs 更狠的零回归边界：
 // prefs 里残留了上次记住的 WS 字符串/数值（path/query/subprotocol/ping），
-// 但 WebSocket 开关从未被记住为开 —— body 同样不得出现任何 ws_* 键。
+// 但 WebSocket 开关从未被记住为开 —— body 应显式带 websocket:false，
+// 且不得出现任何 ws_* 详细键。
 // （设计 §8 的零回归基准是 fresh 用户无偏好；此处额外验证开关关时残留值不泄漏。）
 func TestQAZeroRegressionWithRememberedWSPrefs(t *testing.T) {
 	creds := Credentials{
@@ -78,9 +83,12 @@ func TestQAZeroRegressionWithRememberedWSPrefs(t *testing.T) {
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatalf("解析 body 失败: %v", err)
 	}
+	if got := string(decoded["websocket"]); got != "false" {
+		t.Errorf("取消勾选时 body.websocket = %s, 期望 false: %s", got, raw)
+	}
 	for key := range decoded {
-		if key == "websocket" || strings.HasPrefix(key, "ws_") {
-			t.Errorf("WS 关闭时 body 不应出现键 %q（prefs 残留）: %s", key, raw)
+		if strings.HasPrefix(key, "ws_") {
+			t.Errorf("WS 关闭时 body 不应出现详细键 %q（prefs 残留）: %s", key, raw)
 		}
 	}
 }
@@ -145,8 +153,13 @@ func TestQAConnectBodyTagsMatchDTOContract(t *testing.T) {
 			t.Errorf("connectBody.%s 缺少 omitempty: %q", field, full)
 		}
 	}
-	// 指针语义守护：&0 / &false 能被 omitempty 正常下发。
-	for _, field := range []string{"WSPingInterval", "WSFallback"} {
+	// 三态指针语义守护：所有高级参数与开关键都为指针，空串/空列表/0/false 可被 omitempty 正常下发。
+	for _, field := range []string{
+		"CertFile", "KeyFile", "UserAgent", "CAFile", "Insecure", "MTU", "DTLS",
+		"DNS", "NoAutoReconnect", "ReconnectInitialBackoff", "ReconnectMaxBackoff",
+		"ReconnectMaxAttempts", "WebSocket", "WSPath", "WSQuery", "WSSubprotocol",
+		"WSPingInterval", "WSFallback",
+	} {
 		f, _ := typ.FieldByName(field)
 		if f.Type.Kind() != reflect.Pointer {
 			t.Errorf("connectBody.%s 应为指针类型，实际 %s", field, f.Type)
@@ -154,12 +167,12 @@ func TestQAConnectBodyTagsMatchDTOContract(t *testing.T) {
 	}
 }
 
-// TestQAExplicitFalseZeroSurviveJSONRoundTrip body 层 &false / &0 经 JSON 序列化后
-// 必须仍然出现（这是引入指针的核心动机），且 marshaled 值精确为 false / 0。
+// TestQAExplicitFalseZeroSurviveJSONRoundTrip body 层 &true / &false / &0 经 JSON
+// 序列化后必须仍然出现（这是引入指针的核心动机），且 marshaled 值精确为 true/false/0。
 func TestQAExplicitFalseZeroSurviveJSONRoundTrip(t *testing.T) {
 	ping, fallback := 0, false
 	body := connectBody{
-		WebSocket: true, WSPath: "/socket.io/",
+		WebSocket: ptrOf(true), WSPath: ptrOf("/socket.io/"),
 		WSPingInterval: &ping, WSFallback: &fallback,
 	}
 	raw, err := json.Marshal(body)
@@ -170,10 +183,36 @@ func TestQAExplicitFalseZeroSurviveJSONRoundTrip(t *testing.T) {
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatalf("解析 body 失败: %v", err)
 	}
+	if got := string(decoded["websocket"]); got != "true" {
+		t.Errorf("body.websocket = %s, 期望 true（&true 不应被 omitempty 省略）", got)
+	}
 	if got := string(decoded["ws_fallback"]); got != "false" {
 		t.Errorf("body.ws_fallback = %s, 期望 false（&false 不应被 omitempty 省略）", got)
 	}
 	if got := string(decoded["ws_ping_interval"]); got != "0" {
 		t.Errorf("body.ws_ping_interval = %s, 期望 0（&0 不应被 omitempty 省略）", got)
+	}
+}
+
+// TestQAUncheckedWebsocketKeySurviveJSONRoundTrip 是本次 bug 的独立回归守护：
+// buildConnectBody 产出的 &false 经 JSON 序列化后必须仍然带 websocket:false，
+// 否则后端把缺失键当作「未指定」，沿用上一轮的 WS=true 配置。
+func TestQAUncheckedWebsocketKeySurviveJSONRoundTrip(t *testing.T) {
+	body := buildConnectBody(Credentials{WebSocket: false}, localPrefs{})
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("序列化 body 失败: %v", err)
+	}
+	var decoded map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("解析 body 失败: %v", err)
+	}
+	if got := string(decoded["websocket"]); got != "false" {
+		t.Errorf("body.websocket = %s, 期望 false: %s", got, raw)
+	}
+	for key := range decoded {
+		if strings.HasPrefix(key, "ws_") {
+			t.Errorf("取消勾选后不应下发详细键 %q: %s", key, raw)
+		}
 	}
 }

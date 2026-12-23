@@ -350,33 +350,34 @@ type localPrefs struct {
 // connectBody 是 POST /api/connect 的请求体，字段名与后端 ConnectRequestDTO 逐字对齐。
 // 本结构没有 password 字段，密码绝不进入 REST 请求体。
 type connectBody struct {
-	RouteMode               string   `json:"route_mode,omitempty"`
-	Server                  string   `json:"server,omitempty"`
-	Username                string   `json:"username,omitempty"`
-	Auth                    string   `json:"auth,omitempty"`
-	Fingerprint             string   `json:"fingerprint,omitempty"`
-	CertFile                string   `json:"cert_file,omitempty"`
-	KeyFile                 string   `json:"key_file,omitempty"`
-	UserAgent               string   `json:"user_agent,omitempty"`
-	CAFile                  string   `json:"ca_file,omitempty"`
-	Insecure                bool     `json:"insecure,omitempty"`
-	MTU                     int      `json:"mtu,omitempty"`
-	DTLS                    bool     `json:"dtls,omitempty"`
-	DNS                     []string `json:"dns,omitempty"`
-	NoAutoReconnect         bool     `json:"no_auto_reconnect,omitempty"`
-	ReconnectInitialBackoff int      `json:"reconnect_initial_backoff,omitempty"`
-	ReconnectMaxBackoff     int      `json:"reconnect_max_backoff,omitempty"`
-	ReconnectMaxAttempts    int      `json:"reconnect_max_attempts,omitempty"`
+	RouteMode               string    `json:"route_mode,omitempty"`
+	Server                  string    `json:"server,omitempty"`
+	Username                string    `json:"username,omitempty"`
+	Auth                    string    `json:"auth,omitempty"`
+	Fingerprint             string    `json:"fingerprint,omitempty"`
+	CertFile                *string   `json:"cert_file,omitempty"`
+	KeyFile                 *string   `json:"key_file,omitempty"`
+	UserAgent               *string   `json:"user_agent,omitempty"`
+	CAFile                  *string   `json:"ca_file,omitempty"`
+	Insecure                *bool     `json:"insecure,omitempty"`
+	MTU                     *int      `json:"mtu,omitempty"`
+	DTLS                    *bool     `json:"dtls,omitempty"`
+	DNS                     *[]string `json:"dns,omitempty"`
+	NoAutoReconnect         *bool     `json:"no_auto_reconnect,omitempty"`
+	ReconnectInitialBackoff *int      `json:"reconnect_initial_backoff,omitempty"`
+	ReconnectMaxBackoff     *int      `json:"reconnect_max_backoff,omitempty"`
+	ReconnectMaxAttempts    *int      `json:"reconnect_max_attempts,omitempty"`
 
 	// ---- WebSocket 高级参数（与 ConnectRequestDTO 逐字对齐）----
-	// WSPingInterval/WSFallback 用指针：nil=未指定（省略），&0/&false=显式关闭。
+	// 所有字段三态指针：nil=省略（未指定），非 nil=用户明确值（含空串/空列表/0/false）。
+	// WebSocket 无条件下发 &credentials.WebSocket；ws_* 详细键只在 WS 启用时下发。
 	// 唯一改名点：shell 的 WSNoFallback 在 buildConnectBody 里取反写入 WSFallback。
-	WebSocket      bool   `json:"websocket,omitempty"`
-	WSPath         string `json:"ws_path,omitempty"`
-	WSQuery        string `json:"ws_query,omitempty"`
-	WSSubprotocol  string `json:"ws_subprotocol,omitempty"`
-	WSPingInterval *int   `json:"ws_ping_interval,omitempty"`
-	WSFallback     *bool  `json:"ws_fallback,omitempty"`
+	WebSocket      *bool   `json:"websocket,omitempty"`
+	WSPath         *string `json:"ws_path,omitempty"`
+	WSQuery        *string `json:"ws_query,omitempty"`
+	WSSubprotocol  *string `json:"ws_subprotocol,omitempty"`
+	WSPingInterval *int    `json:"ws_ping_interval,omitempty"`
+	WSFallback     *bool   `json:"ws_fallback,omitempty"`
 }
 
 // firstNonEmpty 返回首个非空字符串，用于表单值回退到偏好值。
@@ -399,35 +400,27 @@ func firstNonZero(values ...int) int {
 	return 0
 }
 
-// fillFromPrefs 把用户留空的字段用已保存偏好补齐（不触碰密码）。
-func fillFromPrefs(c *Credentials, prefs localPrefs) {
-	c.Server = firstNonEmpty(c.Server, prefs.Server)
-	c.Username = firstNonEmpty(c.Username, prefs.Username)
-	c.Auth = firstNonEmpty(c.Auth, prefs.Auth)
-	c.Fingerprint = firstNonEmpty(c.Fingerprint, prefs.Fingerprint)
-	c.RouteMode = firstNonEmpty(c.RouteMode, prefs.RouteMode)
-	c.UserAgent = firstNonEmpty(c.UserAgent, prefs.UserAgent)
-	c.CertFile = firstNonEmpty(c.CertFile, prefs.CertFile)
-	c.KeyFile = firstNonEmpty(c.KeyFile, prefs.KeyFile)
-	c.CAFile = firstNonEmpty(c.CAFile, prefs.CAFile)
-	if len(c.DNS) == 0 {
-		c.DNS = append([]string(nil), prefs.DNS...)
+// fillFromPrefs 只做输入规范化（trim 字符串与 DNS 每项、normalize theme），不做偏好回填。
+// 登录页 HTML 与凭据弹窗都已用 prefs 渲染了全部字段初值，表单提交即用户确认过的完整意图；
+// 这里若再按偏好补齐，用户清空 DNS/UserAgent/证书路径/MTU/重连数值或取消勾选都会被旧值复活，
+// 随后 PersistRemembered 又把旧值写回 prefs.json，导致「清空后下次仍被回填」。
+func fillFromPrefs(c *Credentials, _ localPrefs) {
+	c.Server = strings.TrimSpace(c.Server)
+	c.Username = strings.TrimSpace(c.Username)
+	c.Auth = strings.TrimSpace(c.Auth)
+	c.Fingerprint = strings.TrimSpace(c.Fingerprint)
+	c.RouteMode = strings.TrimSpace(c.RouteMode)
+	c.UserAgent = strings.TrimSpace(c.UserAgent)
+	c.CertFile = strings.TrimSpace(c.CertFile)
+	c.KeyFile = strings.TrimSpace(c.KeyFile)
+	c.CAFile = strings.TrimSpace(c.CAFile)
+	for i := range c.DNS {
+		c.DNS[i] = strings.TrimSpace(c.DNS[i])
 	}
-	c.MTU = firstNonZero(c.MTU, prefs.MTU)
-	c.DTLS = c.DTLS || prefs.DTLS
-	c.Insecure = c.Insecure || prefs.Insecure
-	c.NoAutoReconnect = c.NoAutoReconnect || prefs.NoAutoReconnect
-	c.ReconnectInitialBackoff = firstNonZero(c.ReconnectInitialBackoff, prefs.ReconnectInitialBackoff)
-	c.ReconnectMaxBackoff = firstNonZero(c.ReconnectMaxBackoff, prefs.ReconnectMaxBackoff)
-	c.ReconnectMaxAttempts = firstNonZero(c.ReconnectMaxAttempts, prefs.ReconnectMaxAttempts)
-	// WebSocket 回退与现有 bool/string/int 字段完全同构：表单值优先，偏好补齐。
-	c.WebSocket = c.WebSocket || prefs.WebSocket
-	c.WSPath = firstNonEmpty(c.WSPath, prefs.WSPath)
-	c.WSQuery = firstNonEmpty(c.WSQuery, prefs.WSQuery)
-	c.WSSubprotocol = firstNonEmpty(c.WSSubprotocol, prefs.WSSubprotocol)
-	c.WSPingInterval = firstNonZero(c.WSPingInterval, prefs.WSPingInterval)
-	c.WSNoFallback = c.WSNoFallback || prefs.WSNoFallback
-	c.Theme = normalizeTheme(firstNonEmpty(c.Theme, prefs.Theme))
+	c.WSPath = strings.TrimSpace(c.WSPath)
+	c.WSQuery = strings.TrimSpace(c.WSQuery)
+	c.WSSubprotocol = strings.TrimSpace(c.WSSubprotocol)
+	c.Theme = normalizeTheme(c.Theme)
 }
 
 // wsTextDefault 给 HTML 输入框提供默认展示值：用户值优先，留空回退到 config 默认值。
@@ -440,36 +433,44 @@ func wsIntDefault(value int, fallback int) int {
 	return firstNonZero(value, fallback)
 }
 
-// buildConnectBody 把表单/偏好合并后的凭据映射成 REST 请求体（不含密码）。
-// 纯函数，便于单测覆盖「WS 关闭时 body 不含任何 ws_* 键」的零回归铁律。
-func buildConnectBody(credentials Credentials, prefs localPrefs) connectBody {
-	// 表单值优先，留空项已在 fillFromPrefs 中补齐；此处不再读取凭据中的密码。
-	body := connectBody{
-		RouteMode:               firstNonEmpty(credentials.RouteMode, prefs.RouteMode),
-		Server:                  firstNonEmpty(credentials.Server, prefs.Server),
-		Username:                firstNonEmpty(credentials.Username, prefs.Username),
-		Auth:                    firstNonEmpty(credentials.Auth, prefs.Auth),
-		Fingerprint:             firstNonEmpty(credentials.Fingerprint, prefs.Fingerprint),
-		CertFile:                firstNonEmpty(credentials.CertFile, prefs.CertFile),
-		KeyFile:                 firstNonEmpty(credentials.KeyFile, prefs.KeyFile),
-		UserAgent:               firstNonEmpty(credentials.UserAgent, prefs.UserAgent),
-		CAFile:                  firstNonEmpty(credentials.CAFile, prefs.CAFile),
-		Insecure:                credentials.Insecure || prefs.Insecure,
-		MTU:                     firstNonZero(credentials.MTU, prefs.MTU),
-		DTLS:                    credentials.DTLS || prefs.DTLS,
-		DNS:                     credentials.DNS,
-		NoAutoReconnect:         credentials.NoAutoReconnect || prefs.NoAutoReconnect,
-		ReconnectInitialBackoff: firstNonZero(credentials.ReconnectInitialBackoff, prefs.ReconnectInitialBackoff),
-		ReconnectMaxBackoff:     firstNonZero(credentials.ReconnectMaxBackoff, prefs.ReconnectMaxBackoff),
-		ReconnectMaxAttempts:    firstNonZero(credentials.ReconnectMaxAttempts, prefs.ReconnectMaxAttempts),
+// buildConnectBody 把表单凭据映射成 REST 请求体（不含密码）。
+// 纯函数：所有高级参数与开关键无条件下发三态指针，明确区分「用户清空」与「未指定」；
+// 仅 ws_* 详细键在 WS 启用时才下发，保持未启用 WS 时无 ws_* 详细键的零回归铁律。
+func buildConnectBody(credentials Credentials, _ localPrefs) connectBody {
+	trimmedPtr := func(s string) *string {
+		v := strings.TrimSpace(s)
+		return &v
 	}
-	// WS 默认关闭：未勾选时下面所有字段保持零值/nil，omitempty 令 body 中不出现任何 ws_* 键。
+	// 显式清空 DNS 必须序列化为 [] 而非 null，使后端 *req.DNS 解出非空指针 + 空切片。
+	dns := credentials.DNS
+	if dns == nil {
+		dns = []string{}
+	}
+	body := connectBody{
+		RouteMode:               strings.TrimSpace(credentials.RouteMode),
+		Server:                  strings.TrimSpace(credentials.Server),
+		Username:                strings.TrimSpace(credentials.Username),
+		Auth:                    strings.TrimSpace(credentials.Auth),
+		Fingerprint:             strings.TrimSpace(credentials.Fingerprint),
+		CertFile:                trimmedPtr(credentials.CertFile),
+		KeyFile:                 trimmedPtr(credentials.KeyFile),
+		UserAgent:               trimmedPtr(credentials.UserAgent),
+		CAFile:                  trimmedPtr(credentials.CAFile),
+		Insecure:                &credentials.Insecure,
+		MTU:                     &credentials.MTU,
+		DTLS:                    &credentials.DTLS,
+		DNS:                     &dns,
+		NoAutoReconnect:         &credentials.NoAutoReconnect,
+		ReconnectInitialBackoff: &credentials.ReconnectInitialBackoff,
+		ReconnectMaxBackoff:     &credentials.ReconnectMaxBackoff,
+		ReconnectMaxAttempts:    &credentials.ReconnectMaxAttempts,
+		WebSocket:               &credentials.WebSocket,
+	}
 	if credentials.WebSocket {
-		body.WebSocket = true
-		body.WSPath = firstNonEmpty(credentials.WSPath, prefs.WSPath)
-		body.WSQuery = firstNonEmpty(credentials.WSQuery, prefs.WSQuery)
-		body.WSSubprotocol = firstNonEmpty(credentials.WSSubprotocol, prefs.WSSubprotocol)
-		pi := firstNonZero(credentials.WSPingInterval, prefs.WSPingInterval)
+		body.WSPath = trimmedPtr(credentials.WSPath)
+		body.WSQuery = trimmedPtr(credentials.WSQuery)
+		body.WSSubprotocol = trimmedPtr(credentials.WSSubprotocol)
+		pi := credentials.WSPingInterval
 		body.WSPingInterval = &pi // &0 表示显式禁用心跳，必须下发
 		// 唯一改名点：shell 层反向存 WSNoFallback（勾选=禁用降级），
 		// REST 层是 WSFallback（true=允许降级），因此这里取反。

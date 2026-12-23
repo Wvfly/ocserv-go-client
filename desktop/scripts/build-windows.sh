@@ -15,6 +15,9 @@ DAEMON_OUT="${DAEMON_OUT:-$(dirname "${OUT_PATH}")/govpn-ui.exe}"
 EXTRA_LDFLAGS="${EXTRA_LDFLAGS:-}"
 ICON_ICO="${ICON_ICO:-${DESKTOP_DIR}/icon.ico}"
 
+# 用户偏好（2026-12-23 确认）：只有桌面启动程序 govpn-desktop.exe 带高清程序图标；
+# 主 module 的 CLI/提权后端 exe（govpn.exe、govpn-ui.exe）一律不带程序图标。
+# 因此 .syso 只放在 desktop/ 目录，绝不复制到仓库根。
 # Windows Git Bash 下把 POSIX 路径转成 goversioninfo.exe（原生 PE）可识别的形式。
 to_native_path() {
   if command -v cygpath >/dev/null 2>&1; then
@@ -56,10 +59,10 @@ fi
 
 mkdir -p "$(dirname "${OUT_PATH}")" "$(dirname "${DAEMON_OUT}")"
 
-echo "[2/5] 生成 Windows 图标资源（goversioninfo -> .syso）"
+echo "[2/5] 生成 Windows 图标资源（goversioninfo -> .syso，仅桌面壳使用）"
 # Go 链接器会自动链接 main 包目录下匹配 GOOS/GOARCH 后缀的 .syso：
-#   - desktop/resource_windows_<arch>.syso  -> govpn-desktop.exe
-#   - 仓库根/resource_windows_<arch>.syso    -> govpn-ui.exe（同源主 module）
+#   - desktop/resource_windows_<arch>.syso  -> govpn-desktop.exe（带高清图标）
+#   - 仓库根不放置 .syso                     -> govpn.exe / govpn-ui.exe 不带程序图标
 # 带架构后缀可避免 darwin/linux 构建误链 Windows COFF 资源。
 SYSO_NAME="resource_windows_${GOARCH_VAL}.syso"
 gvi_arch_flags=()
@@ -72,7 +75,13 @@ case "${GOARCH_VAL}" in
     exit 1
     ;;
 esac
-rm -f "${DESKTOP_DIR}"/resource_windows_*.syso "${ROOT_DIR}"/resource_windows_*.syso
+# 精确清理旧的 .syso（仓库根残留会导致 CLI exe 误链图标），单文件删除避免批量保护。
+if [ -f "${DESKTOP_DIR}/${SYSO_NAME}" ]; then
+  rm -f "${DESKTOP_DIR}/${SYSO_NAME}"
+fi
+if [ -f "${ROOT_DIR}/${SYSO_NAME}" ]; then
+  rm -f "${ROOT_DIR}/${SYSO_NAME}"
+fi
 (
   cd "${DESKTOP_DIR}"
   "${GVI_BIN}" "${gvi_arch_flags[@]}" \
@@ -84,9 +93,8 @@ if [ ! -f "${DESKTOP_DIR}/${SYSO_NAME}" ]; then
   echo "[错误] goversioninfo 未生成 ${DESKTOP_DIR}/${SYSO_NAME}" >&2
   exit 1
 fi
-cp "${DESKTOP_DIR}/${SYSO_NAME}" "${ROOT_DIR}/${SYSO_NAME}"
 echo "      图标: ${ICON_ICO}"
-echo "      资源: ${SYSO_NAME}（desktop/ 与仓库根各一份）"
+echo "      资源: desktop/${SYSO_NAME}（仅桌面壳；CLI/提权后端 exe 不带图标）"
 
 echo "[3/5] 构建 Windows GUI 子系统桌面壳"
 build_args=("build" "-trimpath")
@@ -102,10 +110,11 @@ build_args+=("-o" "${OUT_PATH}" ".")
 
 (cd "${DESKTOP_DIR}" && GOOS=windows GOARCH="${GOARCH_VAL}" CGO_ENABLED=0 "${GO_BIN}" "${build_args[@]}")
 
-echo "[4/5] 构建 GUI 子系统提权后端 govpn-ui.exe"
+echo "[4/5] 构建 GUI 子系统提权后端 govpn-ui.exe（不带程序图标）"
 # govpn-ui.exe 与主 module 的 govpn.exe 完全同源，仅链接参数多一个 -H windowsgui：
 # PE Subsystem=2，ShellExecuteW(runas) 提权拉起时 Windows 不分配 conhost 窗口，
-# 消除“UAC 确认后终端一闪而过”。主 module 无 cgo 依赖，无需 TAGS。
+# 消除“UAC 确认后终端一闪而过”。主 module 无 cgo 依赖，无需 TAGS；
+# 仓库根无 .syso，故 govpn-ui.exe 与 govpn.exe 均不带程序图标，仅桌面壳带图标。
 daemon_args=("build" "-trimpath" "-ldflags" "${linker_flags}" "-o" "${DAEMON_OUT}" ".")
 (cd "${ROOT_DIR}" && GOOS=windows GOARCH="${GOARCH_VAL}" CGO_ENABLED=0 "${GO_BIN}" "${daemon_args[@]}")
 

@@ -30,7 +30,7 @@ func connectWithWSRequest(t *testing.T, req model.ConnectRequestDTO) config.Conf
 	return f.lastConfig()
 }
 
-// TestManagerWSDefaultNoOverride 验证 GUI 未下发任何 WS 键时（WebSocket=false、
+// TestManagerWSDefaultNoOverride 验证 GUI 未下发任何 WS 键时（WebSocket=nil、
 // 其余零值/nil），cfg 的 WS 字段与 daemon 基础配置逐字一致。
 func TestManagerWSDefaultNoOverride(t *testing.T) {
 	base := config.Default()
@@ -49,8 +49,8 @@ func TestManagerWSDefaultNoOverride(t *testing.T) {
 func TestManagerWSEnabledOverridesEachField(t *testing.T) {
 	ping, fallback := 10, false
 	cfg := connectWithWSRequest(t, model.ConnectRequestDTO{
-		WebSocket: true, WSPath: "/chat/", WSQuery: "EIO=4&transport=websocket",
-		WSSubprotocol: "chat.v2", WSPingInterval: &ping, WSFallback: &fallback,
+		WebSocket: ptrOf(true), WSPath: ptrOf("/chat/"), WSQuery: ptrOf("EIO=4&transport=websocket"),
+		WSSubprotocol: ptrOf("chat.v2"), WSPingInterval: &ping, WSFallback: &fallback,
 	})
 	if !cfg.WebSocket {
 		t.Error("cfg.WebSocket 应为 true")
@@ -75,7 +75,7 @@ func TestManagerWSEnabledOverridesEachField(t *testing.T) {
 func TestManagerWSExplicitZeroAndFalse(t *testing.T) {
 	ping, fallback := 0, false
 	cfg := connectWithWSRequest(t, model.ConnectRequestDTO{
-		WebSocket: true, WSPingInterval: &ping, WSFallback: &fallback,
+		WebSocket: ptrOf(true), WSPingInterval: &ping, WSFallback: &fallback,
 	})
 	if cfg.WSPingInterval != 0 {
 		t.Errorf("显式 &0 应把心跳写为 0, 实际 %d", cfg.WSPingInterval)
@@ -124,12 +124,73 @@ func TestManagerWSValidateSkippedWhenDisabled(t *testing.T) {
 func TestManagerWSEnabledInvalidConfigRejected(t *testing.T) {
 	m, f := newTestManager(t)
 	got := m.Connect(context.Background(), model.ConnectRequestDTO{
-		WebSocket: true, WSPath: "no-leading-slash",
+		WebSocket: ptrOf(true), WSPath: ptrOf("no-leading-slash"),
 	})
 	if got.Status != "failed" {
 		t.Fatalf("非法 WS 路径应拒绝连接，实际 %+v", got)
 	}
 	if f.callCount() != 0 {
 		t.Error("校验失败不应创建会话")
+	}
+}
+
+// TestManagerWSExplicitFalseResetsStickyTrue 是本次 bug 的端到端回归守护：
+// 先用 &true 连一次让 m.cfg.WebSocket 变 true，主动断开后再用 &false 连接，
+// 必须把配置切回非 WS 模式；若把 &false 当成「未指定」则本测试会失败。
+func TestManagerWSExplicitFalseResetsStickyTrue(t *testing.T) {
+	m, f := newTestManager(t)
+	block := make(chan struct{})
+	f.block = block
+	defer func() {
+		select {
+		case <-block:
+		default:
+			close(block)
+		}
+	}()
+
+	first := m.Connect(context.Background(), model.ConnectRequestDTO{WebSocket: ptrOf(true)})
+	if first.Status != "accepted" {
+		t.Fatalf("首次连接结果 = %+v", first)
+	}
+	waitPhase(t, m, PhaseConnected, time.Second)
+	if cfg := f.lastConfig(); !cfg.WebSocket {
+		t.Fatal("首次连接应启用 WS")
+	}
+	m.mu.Lock()
+	sticky := m.cfg.WebSocket
+	m.mu.Unlock()
+	if !sticky {
+		t.Fatal("首次连接后 m.cfg.WebSocket 应为 true（前置条件）")
+	}
+
+	disconnected := m.Disconnect(context.Background())
+	if disconnected.Status != "accepted" {
+		t.Fatalf("断开结果 = %+v", disconnected)
+	}
+	waitPhase(t, m, PhaseIdle, time.Second)
+	// 等后台会话真正退出（Disconnect 会清凭据，需在其收口后重新投递）。
+	deadline := time.Now().Add(time.Second)
+	for f.returnCount() < 1 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if f.returnCount() < 1 {
+		t.Fatal("后台会话未在 1s 内退出")
+	}
+	m.SetCredential("pw-2")
+
+	second := m.Connect(context.Background(), model.ConnectRequestDTO{WebSocket: ptrOf(false)})
+	if second.Status != "accepted" {
+		t.Fatalf("第二次连接结果 = %+v", second)
+	}
+	waitPhase(t, m, PhaseConnected, time.Second)
+	if cfg := f.lastConfig(); cfg.WebSocket {
+		t.Error("显式 &false 必须把会话配置切回非 WS 模式")
+	}
+	m.mu.Lock()
+	final := m.cfg.WebSocket
+	m.mu.Unlock()
+	if final {
+		t.Error("显式 &false 必须把 m.cfg.WebSocket 重置为 false")
 	}
 }

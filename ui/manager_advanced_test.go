@@ -9,6 +9,9 @@ import (
 	"github.com/govpn/ocserv-go-client/model"
 )
 
+// ptrOf 返回任意值的指针，方便单测构造三态指针 DTO。
+func ptrOf[T any](v T) *T { return &v }
+
 // TestManagerConnectAdvancedParams 验证登录页高级参数覆盖 daemon 基础配置，
 // 且 password 仍只来自内存凭据 IPC（请求体字段里根本没有密码）。
 func TestManagerConnectAdvancedParams(t *testing.T) {
@@ -22,25 +25,25 @@ func TestManagerConnectAdvancedParams(t *testing.T) {
 			close(block)
 		}
 	}()
-	wsPing, wsFallback := 12, false
 	got := m.Connect(context.Background(), model.ConnectRequestDTO{
-		CertFile:                "/tmp/client.pem",
-		KeyFile:                 "/tmp/client.key",
-		UserAgent:               "GuiAgent/1.0",
-		CAFile:                  "/tmp/ca.pem",
-		Insecure:                true,
-		MTU:                     1300,
-		DNS:                     []string{"1.1.1.1", "8.8.8.8"},
-		NoAutoReconnect:         true,
-		ReconnectInitialBackoff: 2,
-		ReconnectMaxBackoff:     45,
-		ReconnectMaxAttempts:    3,
-		WebSocket:               true,
-		WSPath:                  "/chat/",
-		WSQuery:                 "q=1",
-		WSSubprotocol:           "chat.v2",
-		WSPingInterval:          &wsPing,
-		WSFallback:              &wsFallback,
+		CertFile:                ptrOf("/tmp/client.pem"),
+		KeyFile:                 ptrOf("/tmp/client.key"),
+		UserAgent:               ptrOf("GuiAgent/1.0"),
+		CAFile:                  ptrOf("/tmp/ca.pem"),
+		Insecure:                ptrOf(true),
+		MTU:                     ptrOf(1300),
+		DNS:                     ptrOf([]string{"1.1.1.1", "8.8.8.8"}),
+		NoAutoReconnect:         ptrOf(true),
+		ReconnectInitialBackoff: ptrOf(2),
+		ReconnectMaxBackoff:     ptrOf(45),
+		ReconnectMaxAttempts:    ptrOf(3),
+		DTLS:                    ptrOf(true),
+		WebSocket:               ptrOf(true),
+		WSPath:                  ptrOf("/chat/"),
+		WSQuery:                 ptrOf("q=1"),
+		WSSubprotocol:           ptrOf("chat.v2"),
+		WSPingInterval:          ptrOf(12),
+		WSFallback:              ptrOf(false),
 	})
 	if got.Status != "accepted" {
 		t.Fatalf("连接结果 = %+v", got)

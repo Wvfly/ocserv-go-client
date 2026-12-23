@@ -134,60 +134,66 @@ func (m *Manager) Connect(ctx context.Context, req model.ConnectRequestDTO) mode
 	if v := strings.TrimSpace(req.Fingerprint); v != "" {
 		cfg.Fingerprint = strings.ToLower(v)
 	}
-	if req.DTLS {
-		cfg.DTLS = true
+	// 登录页高级参数三态指针：nil=未指定（沿用 m.cfg 基础配置，Web 直连零回归）；
+	// 非 nil=用户明确值（含空串/空列表/0/false），必须写回 cfg，否则清空粘住。
+	if req.DTLS != nil {
+		cfg.DTLS = *req.DTLS
 	}
-	// 登录页高级参数：空值一律不覆盖 daemon 基础配置（沿用上面的 TrimSpace 判空风格）。
-	if v := strings.TrimSpace(req.CertFile); v != "" {
-		cfg.CertFile = v
+	if req.CertFile != nil {
+		cfg.CertFile = *req.CertFile
 	}
-	if v := strings.TrimSpace(req.KeyFile); v != "" {
-		cfg.KeyFile = v
+	if req.KeyFile != nil {
+		cfg.KeyFile = *req.KeyFile
 	}
-	if v := strings.TrimSpace(req.UserAgent); v != "" {
-		cfg.UserAgent = v
+	if req.UserAgent != nil {
+		cfg.UserAgent = *req.UserAgent
 	}
-	if v := strings.TrimSpace(req.CAFile); v != "" {
-		cfg.CAFile = v
+	if req.CAFile != nil {
+		cfg.CAFile = *req.CAFile
 	}
-	if req.Insecure {
-		cfg.Insecure = true
+	if req.Insecure != nil {
+		cfg.Insecure = *req.Insecure
 	}
-	if req.MTU != 0 {
-		cfg.MTU = req.MTU
+	if req.MTU != nil {
+		// cfg.Validate 要求 MTU 在 1..65535；表单留空（&0）语义是回到默认值，
+		// 直接写 0 会让桌面壳每次登录都被校验拒绝。
+		if *req.MTU > 0 {
+			cfg.MTU = *req.MTU
+		} else {
+			cfg.MTU = config.DefaultMTU
+		}
 	}
-	if len(req.DNS) > 0 {
-		cfg.DNS = append([]string(nil), req.DNS...)
+	if req.DNS != nil {
+		cfg.DNS = append([]string(nil), (*req.DNS)...)
 	}
-	if req.NoAutoReconnect {
-		cfg.Reconnect.Enabled = false
+	if req.NoAutoReconnect != nil {
+		cfg.Reconnect.Enabled = !*req.NoAutoReconnect
 	}
 	// 退避数值即便同时要求关闭重连也照写：下次开启时可直接复用用户设定。
-	if req.ReconnectInitialBackoff != 0 {
-		cfg.Reconnect.InitialBackoff = req.ReconnectInitialBackoff
+	// 0 由 config.ReconnectCfg 回退到默认值（Validate 的既有约定）。
+	if req.ReconnectInitialBackoff != nil {
+		cfg.Reconnect.InitialBackoff = *req.ReconnectInitialBackoff
 	}
-	if req.ReconnectMaxBackoff != 0 {
-		cfg.Reconnect.MaxBackoff = req.ReconnectMaxBackoff
+	if req.ReconnectMaxBackoff != nil {
+		cfg.Reconnect.MaxBackoff = *req.ReconnectMaxBackoff
 	}
-	if req.ReconnectMaxAttempts != 0 {
-		cfg.Reconnect.MaxAttempts = req.ReconnectMaxAttempts
+	if req.ReconnectMaxAttempts != nil {
+		cfg.Reconnect.MaxAttempts = *req.ReconnectMaxAttempts
 	}
-	// WebSocket：仅显式值才覆盖 daemon 基础配置（基础配置来自 config.Default()，
-	// 已携带契约默认值）。GUI 未启用 WS 时不会下发任何 ws_* 键，req.WebSocket
-	// 保持 false 且不写开关，daemon 继续走传统 CSTP，保持零回归。
-	if req.WebSocket {
-		cfg.WebSocket = true
+	// WebSocket 三态指针：nil=未指定（沿用 m.cfg 里上一轮的基础配置），
+	// &true=显式启用，&false=显式关闭；Web 页面直连不带该键时保持零回归。
+	if req.WebSocket != nil {
+		cfg.WebSocket = *req.WebSocket
 	}
-	if v := strings.TrimSpace(req.WSPath); v != "" {
-		cfg.WSPath = v
+	if req.WSPath != nil {
+		cfg.WSPath = *req.WSPath
 	}
-	if v := strings.TrimSpace(req.WSQuery); v != "" {
-		cfg.WSQuery = v
+	if req.WSQuery != nil {
+		cfg.WSQuery = *req.WSQuery
 	}
-	if v := strings.TrimSpace(req.WSSubprotocol); v != "" {
-		cfg.WSSubprotocol = v
+	if req.WSSubprotocol != nil {
+		cfg.WSSubprotocol = *req.WSSubprotocol
 	}
-	// 指针 nil=未指定（沿用基础配置）；&0 / &false 是用户显式关闭，必须生效。
 	if req.WSPingInterval != nil {
 		cfg.WSPingInterval = *req.WSPingInterval
 	}

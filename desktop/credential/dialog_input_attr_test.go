@@ -30,7 +30,7 @@ var requiredTextInputIDs = []string{
 	"server", "username", "password", "userAgent",
 	"mtu", "certFile", "keyFile", "caFile",
 	"reconnectInitialBackoff", "reconnectMaxBackoff", "reconnectMaxAttempts",
-	"dns",
+	"dns", "wsPath", "wsQuery", "wsSubprotocol", "wsPingInterval",
 }
 
 // correctionAttrs 是 macOS WKWebView 必须显式关闭的三项输入改写能力。

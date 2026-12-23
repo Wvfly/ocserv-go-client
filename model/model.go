@@ -138,25 +138,37 @@ type PolicyViewDTO struct {
 // ConnectRequestDTO 是 POST /api/connect 的请求体（刻意不含任何凭据字段）。
 // 密码只经本机凭据 IPC 投递，任何情况下都不得进入本结构或 REST body。
 type ConnectRequestDTO struct {
+	// 核心必填字段保持 string 值类型；空值沿用基础配置，不涉及清空场景。
 	RouteMode   string `json:"route_mode,omitempty"`
 	Server      string `json:"server,omitempty"`
 	Username    string `json:"username,omitempty"`
 	Auth        string `json:"auth,omitempty"`
 	Fingerprint string `json:"fingerprint,omitempty"`
-	DTLS        bool   `json:"dtls,omitempty"`
 
-	// ---- 登录页高级参数（全部 omitempty，空值不覆盖 daemon 基础配置）----
-	CertFile                string   `json:"cert_file,omitempty"`
-	KeyFile                 string   `json:"key_file,omitempty"`
-	UserAgent               string   `json:"user_agent,omitempty"`
-	CAFile                  string   `json:"ca_file,omitempty"`
-	Insecure                bool     `json:"insecure,omitempty"`
-	MTU                     int      `json:"mtu,omitempty"`
-	NoAutoReconnect         bool     `json:"no_auto_reconnect,omitempty"`
-	ReconnectInitialBackoff int      `json:"reconnect_initial_backoff,omitempty"`
-	ReconnectMaxBackoff     int      `json:"reconnect_max_backoff,omitempty"`
-	ReconnectMaxAttempts    int      `json:"reconnect_max_attempts,omitempty"`
-	DNS                     []string `json:"dns,omitempty"`
+	// ---- 登录页高级参数（三态指针：nil=未指定沿用基础配置；非 nil=用户明确值）----
+	// 非 nil 允许承载空串/空列表/0/false，用于把上一轮的自定义值显式清空或关闭，
+	// 避免 bool/int/string/slice 的零值被 omitempty 吞掉后粘住旧配置。
+	DTLS                    *bool     `json:"dtls,omitempty"`
+	CertFile                *string   `json:"cert_file,omitempty"`
+	KeyFile                 *string   `json:"key_file,omitempty"`
+	UserAgent               *string   `json:"user_agent,omitempty"`
+	CAFile                  *string   `json:"ca_file,omitempty"`
+	Insecure                *bool     `json:"insecure,omitempty"`
+	MTU                     *int      `json:"mtu,omitempty"`
+	NoAutoReconnect         *bool     `json:"no_auto_reconnect,omitempty"`
+	ReconnectInitialBackoff *int      `json:"reconnect_initial_backoff,omitempty"`
+	ReconnectMaxBackoff     *int      `json:"reconnect_max_backoff,omitempty"`
+	ReconnectMaxAttempts    *int      `json:"reconnect_max_attempts,omitempty"`
+	DNS                     *[]string `json:"dns,omitempty"` // &[]string{} 表示显式清空
+
+	// ---- WebSocket 承载 CSTP（全部三态指针；无凭据字段）----
+	// nil=未指定（沿用基础配置）；&true=显式启用；&false=显式关闭。
+	WebSocket      *bool   `json:"websocket,omitempty"`
+	WSPath         *string `json:"ws_path,omitempty"`
+	WSQuery        *string `json:"ws_query,omitempty"`
+	WSSubprotocol  *string `json:"ws_subprotocol,omitempty"`
+	WSPingInterval *int    `json:"ws_ping_interval,omitempty"` // &0=显式禁用心跳
+	WSFallback     *bool   `json:"ws_fallback,omitempty"`      // &false=显式关闭降级
 }
 
 // ThemeDTO 是 GET/POST /api/theme 的请求/响应 data（四套主题之一）。

@@ -684,7 +684,8 @@ func TestConnectEndpoints(t *testing.T) {
 	if env.Code != 0 {
 		t.Fatalf("成功响应 code 应为 0: %+v", env)
 	}
-	if ctl.connectCalls != 1 || ctl.lastReq.RouteMode != ModeCustom || !ctl.lastReq.DTLS {
+	if ctl.connectCalls != 1 || ctl.lastReq.RouteMode != ModeCustom ||
+		ctl.lastReq.DTLS == nil || !*ctl.lastReq.DTLS {
 		t.Errorf("Connect 参数异常: calls=%d req=%+v", ctl.connectCalls, ctl.lastReq)
 	}
 	if ctl.lastReq.Server != "vpn.example.com:443" || ctl.lastReq.Username != "alice" ||

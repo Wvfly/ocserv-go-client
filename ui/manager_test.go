@@ -277,7 +277,7 @@ func TestManagerConnectMergeAndDisconnect(t *testing.T) {
 	}()
 	got := m.Connect(context.Background(), model.ConnectRequestDTO{
 		Server: "req.example.com", Username: "req-user", RouteMode: "GLOBAL",
-		Auth: "userpass", Fingerprint: "firefox", DTLS: true,
+		Auth: "userpass", Fingerprint: "firefox", DTLS: ptrOf(true),
 	})
 	if got.Status != "accepted" || got.PID != 4242 {
 		t.Fatalf("连接结果 = %+v", got)

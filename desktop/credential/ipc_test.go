@@ -82,10 +82,10 @@ func TestConnectBodyHasNoPasswordField(t *testing.T) {
 
 	data, err := json.Marshal(connectBody{
 		Server: "vpn.example.com", Username: "alice",
-		CertFile: "/tmp/c.crt", KeyFile: "/tmp/c.key", UserAgent: "govpn/1.9",
-		CAFile: "/tmp/ca.crt", Insecure: true, MTU: 1400, DTLS: true,
-		DNS: []string{"10.0.0.1"}, NoAutoReconnect: true,
-		ReconnectInitialBackoff: 2, ReconnectMaxBackoff: 16, ReconnectMaxAttempts: 5,
+		CertFile: ptrOf("/tmp/c.crt"), KeyFile: ptrOf("/tmp/c.key"), UserAgent: ptrOf("govpn/1.9"),
+		CAFile: ptrOf("/tmp/ca.crt"), Insecure: ptrOf(true), MTU: ptrOf(1400), DTLS: ptrOf(true),
+		DNS: ptrOf([]string{"10.0.0.1"}), NoAutoReconnect: ptrOf(true),
+		ReconnectInitialBackoff: ptrOf(2), ReconnectMaxBackoff: ptrOf(16), ReconnectMaxAttempts: ptrOf(5),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -101,6 +101,8 @@ func TestConnectBodyJSONTagsMatchContract(t *testing.T) {
 		"cert_file", "key_file", "user_agent", "ca_file", "insecure", "mtu",
 		"dtls", "dns", "no_auto_reconnect",
 		"reconnect_initial_backoff", "reconnect_max_backoff", "reconnect_max_attempts",
+		"websocket", "ws_path", "ws_query", "ws_subprotocol",
+		"ws_ping_interval", "ws_fallback",
 	}
 	got := make(map[string]bool)
 	typ := reflect.TypeOf(connectBody{})
@@ -118,6 +120,11 @@ func TestConnectBodyJSONTagsMatchContract(t *testing.T) {
 	}
 }
 
+// ptrOf 返回任意值的指针，方便单测构造三态指针 body。
+func ptrOf[T any](v T) *T { return &v }
+
+// TestFillFromPrefs 守护 fillFromPrefs 只做规范化，不再用偏好回填表单字段：
+// 登录页已用 prefs 渲染初值，用户清空后的提交必须原样进入 REST body。
 func TestFillFromPrefs(t *testing.T) {
 	prefs := localPrefs{
 		Server: "saved.example.com", Username: "saved", RouteMode: "tunnel_only",
@@ -127,20 +134,28 @@ func TestFillFromPrefs(t *testing.T) {
 	got := Credentials{Password: "pw", Theme: "sage"}
 	fillFromPrefs(&got, prefs)
 
-	if got.Server != prefs.Server || got.Username != prefs.Username {
-		t.Errorf("Server/Username 回退失败: %+v", got)
+	if got.Server != "" || got.Username != "" || got.UserAgent != "" || got.Auth != "" {
+		t.Errorf("空表单字段不应被偏好回填: %+v", got)
 	}
-	if got.MTU != 1400 || got.UserAgent != "saved-agent" || got.Auth != "userpass" {
-		t.Errorf("高级参数回退失败: %+v", got)
-	}
-	if !reflect.DeepEqual(got.DNS, prefs.DNS) {
-		t.Errorf("DNS 回退失败: %v", got.DNS)
+	if got.MTU != 0 || len(got.DNS) != 0 {
+		t.Errorf("MTU/DNS 不应被偏好回填: %+v", got)
 	}
 	if got.Theme != "sage" {
 		t.Errorf("表单主题应优先于偏好，实际 = %q", got.Theme)
 	}
 	if got.Password != "pw" {
 		t.Error("fillFromPrefs 不应修改密码")
+	}
+
+	// 规范化守护：有值的字段照常 trim，DNS 每项 trim，主题归一化。
+	trimmed := Credentials{
+		Server: "  vpn.example.com  ", UserAgent: "  ua  ",
+		DNS: []string{" 8.8.8.8 ", " 1.1.1.1 "}, Theme: " SAGE ",
+	}
+	fillFromPrefs(&trimmed, prefs)
+	if trimmed.Server != "vpn.example.com" || trimmed.UserAgent != "ua" ||
+		!reflect.DeepEqual(trimmed.DNS, []string{"8.8.8.8", "1.1.1.1"}) || trimmed.Theme != "sage" {
+		t.Errorf("规范化失败: %+v", trimmed)
 	}
 }
 
@@ -276,7 +291,7 @@ func TestRenderLoginHTMLAdvancedResize(t *testing.T) {
 		`"govpn:size:" + w + ":" + h`,
 		`var w = 440;`,
 		`addEventListener("toggle"`,
-		`advanced.open ? 760 : 540`,
+		`advanced.open ? 900 : 540`,
 		"window._wails && typeof window._wails.invoke === \"function\"",
 	} {
 		if !strings.Contains(mainHTML, token) {

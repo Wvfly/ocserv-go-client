@@ -67,6 +67,14 @@ var (
 	flagReconnectInitialBackoff int
 	flagReconnectMaxBackoff     int
 	flagReconnectMaxAttempts    int
+
+	// ---- WebSocket 承载 CSTP flag（默认全部保持零回归）----
+	flagWebSocket      bool
+	flagWSPath         string
+	flagWSQuery        string
+	flagWSSubprotocol  string
+	flagWSPingInterval int
+	flagWSFallback     bool
 )
 
 // connectCmd 是 connect 子命令。
@@ -118,6 +126,14 @@ func init() {
 		config.DefaultReconnectMaxBackoff, "自动重连退避封顶（秒，默认 30）")
 	f.IntVar(&flagReconnectMaxAttempts, "reconnect-max-attempts",
 		config.DefaultReconnectMaxAttempts, "自动重连最大次数（1..100，不含首轮，默认 5）")
+
+	// ---- WebSocket 承载 CSTP：默认关闭，不传时行为与改动前逐字一致 ----
+	f.BoolVar(&flagWebSocket, "websocket", false, "使用原生 WebSocket 承载 CSTP（需服务端开启；失败按 --ws-fallback 降级）")
+	f.StringVar(&flagWSPath, "ws-path", config.DefaultWSPath, "WebSocket 升级端点路径（默认 /socket.io/）")
+	f.StringVar(&flagWSQuery, "ws-query", config.DefaultWSQuery, "WebSocket 升级 URL 查询串（默认 EIO=4&transport=websocket）")
+	f.StringVar(&flagWSSubprotocol, "ws-subprotocol", config.DefaultWSSubprotocol, "WebSocket 子协议/版本标识（默认 chat.v1）")
+	f.IntVar(&flagWSPingInterval, "ws-ping-interval", config.DefaultWSPingInterval, "WebSocket ping 间隔秒数（0..300，0=禁用，默认 25）")
+	f.BoolVar(&flagWSFallback, "ws-fallback", true, "WebSocket 握手失败时降级到传统 CSTP CONNECT（默认 true）")
 }
 
 // reconnectRun / sessionConnect 是可注入的分流执行点：单测用 fake 断言"是否走了重连路径"，
@@ -137,6 +153,20 @@ func applyReconnectFlags(cfg *config.Config, noAuto bool, initial, maxBackoff, a
 	cfg.Reconnect.InitialBackoff = initial
 	cfg.Reconnect.MaxBackoff = maxBackoff
 	cfg.Reconnect.MaxAttempts = attempts
+}
+
+// applyWSFlags 把 6 个 WebSocket flag 写入 cfg。独立函数便于单测验证绑定，
+// 且所有值均来自 cobra flag 默认值（与 config.Default() 一致），不传时零回归。
+func applyWSFlags(cfg *config.Config, enabled bool, path, query, subprotocol string, pingInterval int, fallback bool) {
+	if cfg == nil {
+		return
+	}
+	cfg.WebSocket = enabled
+	cfg.WSPath = path
+	cfg.WSQuery = query
+	cfg.WSSubprotocol = subprotocol
+	cfg.WSPingInterval = pingInterval
+	cfg.WSFallback = fallback
 }
 
 // connectWithReconnect 按 cfg.Reconnect.Enabled 分流连接执行路径：
@@ -207,6 +237,8 @@ func runConnect(cmd *cobra.Command, args []string) error {
 	// 自动重连 flag 绑定：cfg 由 config.Default() 构造已带默认值，这里按 flag 覆盖。
 	applyReconnectFlags(cfg, flagNoAutoReconnect, flagReconnectInitialBackoff,
 		flagReconnectMaxBackoff, flagReconnectMaxAttempts)
+	applyWSFlags(cfg, flagWebSocket, flagWSPath, flagWSQuery, flagWSSubprotocol,
+		flagWSPingInterval, flagWSFallback)
 
 	if err := resolveToken(cfg, flagToken, flagTokenFile, os.Getenv); err != nil {
 		return err

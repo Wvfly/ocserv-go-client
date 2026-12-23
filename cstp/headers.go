@@ -2,10 +2,14 @@
 package cstp
 
 import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strconv"
@@ -26,7 +30,52 @@ const (
 	DefaultBaseMTU = 1500
 	// DefaultAddressType 通告客户端同时支持 IPv6 与 IPv4。
 	DefaultAddressType = "IPv6,IPv4"
+	// DefaultWSPath 是 WS 升级端点默认路径。
+	DefaultWSPath = config.DefaultWSPath
+	// DefaultWSQuery 是默认查询串（DPI 伪装用，服务端忽略）。
+	DefaultWSQuery = config.DefaultWSQuery
+	// WSSubprotocolV1 是线协议版本标识，旧名已废弃，零残留。
+	WSSubprotocolV1 = config.DefaultWSSubprotocol
 )
+
+// BuildWSHandshakeRequest 按契约 §4.1 构造 GET + Upgrade 握手请求。
+// cookieHeader 必须是认证阶段 AuthResult.CookieHeader 原值，逐字节写入 Cookie 头；
+// 请求中不出现 CSTP / X-CSTP-* 等 AnyConnect 标识头（它们只出现在 101 响应方向）。
+func BuildWSHandshakeRequest(cfg *config.Config, cookieHeader string) (*http.Request, error) {
+	effectiveCfg := config.Default()
+	if cfg != nil {
+		effectiveCfg = cfg
+	}
+	we := effectiveCfg.WSEffective()
+
+	target := "https://" + effectiveCfg.ServerAddr() + we.Path
+	u, err := url.Parse(target)
+	if err != nil {
+		return nil, fmt.Errorf("cstp: 解析 WS 升级地址 %q 失败: %w", target, err)
+	}
+	u.RawQuery = we.Query
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, fmt.Errorf("cstp: 构造 WS 握手请求失败: %w", err)
+	}
+	req.Header.Set("User-Agent", effectiveCfg.EffectiveUserAgent())
+	req.Header.Set("Upgrade", "websocket")
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Sec-WebSocket-Version", "13")
+	req.Header.Set("Sec-WebSocket-Protocol", we.Subprotocol)
+	req.Header.Set("Origin", "https://"+effectiveCfg.ServerName())
+
+	keyBytes := make([]byte, 16)
+	if _, err := rand.Read(keyBytes); err != nil {
+		return nil, fmt.Errorf("cstp: 生成 Sec-WebSocket-Key 失败: %w", err)
+	}
+	req.Header.Set("Sec-WebSocket-Key", base64.StdEncoding.EncodeToString(keyBytes))
+	if cookieHeader != "" {
+		req.Header.Set("Cookie", cookieHeader)
+	}
+	return req, nil
+}
 
 // DTLSParams 是服务端下发的 DTLS 协商参数。
 type DTLSParams struct {

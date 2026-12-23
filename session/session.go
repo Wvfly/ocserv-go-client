@@ -19,6 +19,8 @@ import (
 	"syscall"
 	"time"
 
+	utls "github.com/refraction-networking/utls"
+
 	"github.com/govpn/ocserv-go-client/auth"
 	"github.com/govpn/ocserv-go-client/config"
 	"github.com/govpn/ocserv-go-client/cstp"
@@ -45,10 +47,15 @@ type Session struct {
 	tlsCfg  *tls.Config
 	pf      platform.Platform
 	tun     platform.TUNDevice
-	control *cstp.CSTPTunnel
+	control cstp.Tunnel
 	data    tunnel.Tunnel
 	authCli *http.Client
 	stateOK bool
+
+	// WS ping 保活协程（仅 WebSocket 隧道启用）；Close/ctx 取消时停止，避免泄漏。
+	wsPingMu   sync.Mutex
+	wsPingStop chan struct{}
+	wsPingDone chan struct{}
 
 	// ---- 自动重连托管模式（v1.1，仅 Managed() 构造时置位）----
 	// managed=true 时 Close 保留 state/PID、信号与 Web 由 Runner 进程级接管。
@@ -104,6 +111,30 @@ type Session struct {
 var (
 	_ web.StateProvider = (*Session)(nil)
 	_ web.Controller    = (*Session)(nil)
+)
+
+// 隧道建立依赖倒置：单测注入 stub 验证 WS 优先/降级矩阵，生产路径保持原实现。
+type wsHandshaker interface {
+	cstp.Tunnel
+	DoWSHandshake(cookieHeader string) (*http.Response, error)
+}
+
+type cstpConnector interface {
+	cstp.Tunnel
+	DoConnect(req *http.Request) (*http.Response, error)
+}
+
+type tunnelConnDialer func(ctx context.Context, addr, serverName string,
+	profile *tlsutil.FingerprintProfile, tlsCfg *tls.Config) (*utls.UConn, error)
+
+var (
+	sessionDialTunnelConn = tunnelConnDialer(tlsutil.Dial)
+	sessionNewWSTunnel    = func(conn *utls.UConn, mtu int, cfg *config.Config) wsHandshaker {
+		return cstp.NewWSTunnel(conn, mtu, cfg)
+	}
+	sessionNewCSTPTunnel = func(conn *utls.UConn, mtu int) cstpConnector {
+		return cstp.NewCSTPTunnel(conn, mtu)
+	}
 )
 
 // New 构造 Session。可选 Option 仅用于增量能力；不传任何 Option 时
@@ -794,6 +825,184 @@ func (s *Session) cleanResidualOnStartup() {
 	}
 }
 
+// dialTunnel 完成隧道升级：WebSocket=false 时逐字保留传统 CSTP CONNECT 路径；
+// WebSocket=true 时先试 WS，按契约 §10 的失败矩阵决定是否降级到 CONNECT。
+func (s *Session) dialTunnel(ctx context.Context, baseURL, serverName, cookieHeader string) (cstp.Tunnel, *cstp.TunnelConfig, error) {
+	cfg := s.cfg
+	if cfg == nil {
+		cfg = config.Default()
+	}
+	if cfg.WebSocket {
+		tun, tc, err, fallback := s.tryWSTunnel(ctx, baseURL, serverName, cookieHeader)
+		if err == nil {
+			return tun, tc, nil
+		}
+		// 直接使用 tryWSTunnel 的判定：解析 101 头失败等非握手错误不能由 err 重算。
+		if !fallback || !cfg.WSFallback {
+			return nil, nil, err
+		}
+		logger.WithStage(logger.StageSession).Warnf("WebSocket 隧道建立失败，降级传统 CSTP CONNECT: %v", err)
+	}
+	return s.dialCSTPTunnel(ctx, baseURL, serverName, cookieHeader)
+}
+
+// tryWSTunnel 发起一次 WS 隧道尝试。第四个返回值表示是否属于可降级失败类别。
+func (s *Session) tryWSTunnel(ctx context.Context, _ string, serverName, cookieHeader string) (cstp.Tunnel, *cstp.TunnelConfig, error, bool) {
+	cfg := s.cfg
+	if cfg == nil {
+		cfg = config.Default()
+	}
+	conn, err := sessionDialTunnelConn(ctx, cfg.ServerAddr(), serverName, s.profile, s.tlsCfg)
+	if err != nil {
+		return nil, nil, fmt.Errorf("session: 建立 WS TLS 连接失败: %w", err), true
+	}
+	wt := sessionNewWSTunnel(conn, cfg.MTU, cfg)
+	resp, err := wt.DoWSHandshake(cookieHeader)
+	if err != nil {
+		// 握手尚未升级，直接关闭底层连接（不发 WS close 帧）。
+		if conn != nil {
+			_ = conn.Close()
+		}
+		wrapped := fmt.Errorf("session: WS 握手失败: %w", err)
+		return nil, nil, wrapped, wsFallbackAllowed(err)
+	}
+	if resp.Body != nil {
+		defer func() { _ = resp.Body.Close() }()
+	}
+	tc, err := cstp.ParseConnectResponse(resp.Header)
+	if err != nil {
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return nil, nil, fmt.Errorf("session: 解析 WS 101 响应失败: %w", err), true
+	}
+	return wt, tc, nil, false
+}
+
+// wsFallbackAllowed 实现契约 §10 的降级判定：
+// 未开启/路径错/版本不匹配/网络失败可降级；cookie 失效与 bad-request 不降级。
+func wsFallbackAllowed(err error) bool {
+	if errors.Is(err, tlsutil.ErrNetwork) || errors.Is(err, cstp.ErrWSNetwork) {
+		return true
+	}
+	var wsErr *cstp.WSHandshakeError
+	if !errors.As(err, &wsErr) {
+		return false
+	}
+	switch wsErr.Kind {
+	case cstp.WSErrUnavailable, cstp.WSErrSubprotocol, cstp.WSErrNetwork:
+		return true
+	default:
+		return false
+	}
+}
+
+// dialCSTPTunnel 是改动前的传统 CONNECT 路径，零回归。
+func (s *Session) dialCSTPTunnel(ctx context.Context, baseURL, serverName, cookieHeader string) (cstp.Tunnel, *cstp.TunnelConfig, error) {
+	cfg := s.cfg
+	if cfg == nil {
+		cfg = config.Default()
+	}
+	conn, err := sessionDialTunnelConn(ctx, cfg.ServerAddr(), serverName, s.profile, s.tlsCfg)
+	if err != nil {
+		return nil, nil, fmt.Errorf("session: 建立 CSTP TLS 连接失败: %w", err)
+	}
+	ct := sessionNewCSTPTunnel(conn, cfg.MTU)
+	req := cstp.BuildConnectRequestWithCookieHeader(baseURL, cfg, cookieHeader)
+	resp, err := ct.DoConnect(req)
+	if err != nil {
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return nil, nil, fmt.Errorf("session: CSTP CONNECT 失败: %w", err)
+	}
+	if resp.Body != nil {
+		defer func() { _ = resp.Body.Close() }()
+	}
+	tc, err := cstp.ParseConnectResponse(resp.Header)
+	if err != nil {
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return nil, nil, fmt.Errorf("session: 解析 CONNECT 响应失败: %w", err)
+	}
+	return ct, tc, nil
+}
+
+// wsPinger 是 WSTunnel 暴露给 session 的保活能力；仅在 WS 隧道上断言成功。
+type wsPinger interface {
+	Ping() error
+}
+
+// startWSPingLoop 按配置周期发送 WS ping（0=禁用）。契约 §4.5：该心跳独立于
+// CSTP DPD，专门穿透 nginx proxy_read_timeout；非 WS 隧道不启动任何协程。
+func (s *Session) startWSPingLoop(ctx context.Context, tun cstp.Tunnel) {
+	interval := 0
+	if s.cfg != nil {
+		interval = s.cfg.WSEffective().PingInterval
+	}
+	if interval > 0 {
+		s.startWSPingLoopWithInterval(ctx, tun, time.Duration(interval)*time.Second)
+	}
+}
+
+// startWSPingLoopWithInterval 是单测可注入的短周期版本；生产仅由 startWSPingLoop 调用。
+func (s *Session) startWSPingLoopWithInterval(ctx context.Context, tun cstp.Tunnel, interval time.Duration) {
+	if tun == nil || tun.Kind() != "websocket" || interval <= 0 {
+		return
+	}
+	pinger, ok := tun.(wsPinger)
+	if !ok {
+		return
+	}
+	// 同一 Session 若重复启动，先停掉旧协程，避免两个 ticker 并存。
+	s.stopWSPingLoop()
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	s.wsPingMu.Lock()
+	s.wsPingStop, s.wsPingDone = stop, done
+	s.wsPingMu.Unlock()
+
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-stop:
+				return
+			case <-ticker.C:
+				if err := pinger.Ping(); err != nil {
+					logger.WithStage(logger.StageSession).Warnf("WS ping 失败，停止保活: %v", err)
+					return
+				}
+			}
+		}
+	}()
+	logger.WithStage(logger.StageSession).Debugf("WS ping 保活已启动: interval=%s", interval)
+}
+
+// stopWSPingLoop 停止保活协程；幂等，不等待 Ping 返回，避免阻塞 Close。
+func (s *Session) stopWSPingLoop() {
+	s.wsPingMu.Lock()
+	stop := s.wsPingStop
+	s.wsPingStop = nil
+	s.wsPingDone = nil
+	s.wsPingMu.Unlock()
+	if stop != nil {
+		close(stop)
+	}
+}
+
+// wsPingLoopDone 返回当前保活协程的结束信号，供单测确认无泄漏。
+func (s *Session) wsPingLoopDone() <-chan struct{} {
+	s.wsPingMu.Lock()
+	defer s.wsPingMu.Unlock()
+	return s.wsPingDone
+}
+
 // Connect 执行完整连接流程并阻塞至断开。任何失败路径都经 defer Close 兜底清理。
 func (s *Session) Connect(ctx context.Context) error {
 	defer func() {
@@ -871,29 +1080,25 @@ func (s *Session) Connect(ctx context.Context) error {
 		result.CookieNames(), len(result.CookieHeader))
 	authCli.CloseIdleConnections()
 
-	// 4) CSTP CONNECT 升级（另起一条同指纹 TLS 连接）。
-	cstpConn, err := tlsutil.Dial(runCtx, s.cfg.ServerAddr(), serverName, profile, s.tlsCfg)
+	// 4) 隧道升级：WebSocket=false 走原 CSTP CONNECT；true 时优先 WS，按降级矩阵回退。
+	// cookieHeader 为认证阶段拼接好的完整 Cookie 头，避免同名 webvpn 分块丢失。
+	tun, tc, err := s.dialTunnel(runCtx, baseURL, serverName, result.CookieHeader)
 	if err != nil {
-		return fmt.Errorf("session: 建立 CSTP TLS 连接失败: %w", err)
+		return err
 	}
-	ct := cstp.NewCSTPTunnel(cstpConn, s.cfg.MTU)
-	s.control = ct
-	// 使用认证阶段拼接好的完整 Cookie 头，避免同名 webvpn 分块在此丢失。
-	connectReq := cstp.BuildConnectRequestWithCookieHeader(baseURL, s.cfg, result.CookieHeader)
-	resp, err := ct.DoConnect(connectReq)
-	if err != nil {
-		return fmt.Errorf("session: CSTP CONNECT 失败: %w", err)
+	s.control = tun
+	if tun.Kind() == "websocket" {
+		logger.WithStage(logger.StageSession).Infof("WS 隧道建立成功: 本地 %s mtu=%d", tc.Info.Address, tc.Info.MTU)
+		// 保活协程随 runCtx 取消或 Connect 退出停止；Close 亦兜底停止。
+		s.startWSPingLoop(runCtx, tun)
+		defer s.stopWSPingLoop()
+	} else {
+		logger.WithStage(logger.StageSession).Infof("CSTP 隧道建立成功: 本地 %s mtu=%d", tc.Info.Address, tc.Info.MTU)
 	}
-	tc, err := cstp.ParseConnectResponse(resp.Header)
-	_ = resp.Body.Close()
-	if err != nil {
-		return fmt.Errorf("session: 解析 CONNECT 响应失败: %w", err)
-	}
-	logger.WithStage(logger.StageSession).Infof("CSTP 隧道建立成功: 本地 %s mtu=%d", tc.Info.Address, tc.Info.MTU)
 
 	mtu := tc.Info.MTU
 	// 5) 可选 DTLS：失败 Warn 并回退 CSTP，连接不中断。
-	s.data = ct
+	s.data = tun
 	if s.cfg.DTLS && tc.DTLS != nil {
 		dt, derr := dtls.Negotiate(runCtx, s.cfg.ServerAddr(), tc.DTLS, s.tlsCfg,
 			config.DTLSHandshakeTimeout*time.Second)
@@ -1047,6 +1252,8 @@ func (s *Session) Close() error {
 		s.stopSignals()
 		// DNS IPC 每轮 Session 独立启停；defer 已调用一次，这里兜底保证 Close 后无残留。
 		s.stopDNSControl()
+		// WS ping 保活必须在关闭隧道前停止，避免与 close(1000) 竞争写帧。
+		s.stopWSPingLoop()
 
 		// 托管模式保留 state 文件：Runner 会在断线后立即改写 reconnecting 状态，
 		// 重连间隙 status/disconnect/rescue 依赖 PID 持续可查。

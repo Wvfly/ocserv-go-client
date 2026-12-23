@@ -28,6 +28,12 @@ func TestConnectRequestDTOAdvancedFieldContract(t *testing.T) {
 		"ReconnectMaxBackoff":     "reconnect_max_backoff",
 		"ReconnectMaxAttempts":    "reconnect_max_attempts",
 		"DNS":                     "dns",
+		"WebSocket":               "websocket",
+		"WSPath":                  "ws_path",
+		"WSQuery":                 "ws_query",
+		"WSSubprotocol":           "ws_subprotocol",
+		"WSPingInterval":          "ws_ping_interval",
+		"WSFallback":              "ws_fallback",
 	}
 	typ := reflect.TypeOf(model.ConnectRequestDTO{})
 	for field, tag := range want {
@@ -48,8 +54,39 @@ func TestConnectRequestDTOAdvancedFieldContract(t *testing.T) {
 			t.Errorf("ConnectRequestDTO.%s json tag %q 缺少 omitempty（空值会覆盖 daemon 配置）", field, full)
 		}
 	}
-	if len(want) != 11 {
-		t.Fatalf("守护字段数应为 11，实际 %d", len(want))
+	if len(want) != 17 {
+		t.Fatalf("守护字段数应为 17，实际 %d", len(want))
+	}
+	// 三态指针语义：nil=未指定；非 nil=用户明确值（含空串/空列表/0/false），
+	// 必须能被 omitempty 正常下发，否则清空字段会被吞掉并粘住上一轮配置。
+	for field, wantKind := range map[string]reflect.Kind{
+		"DTLS":                    reflect.Pointer,
+		"CertFile":                reflect.Pointer,
+		"KeyFile":                 reflect.Pointer,
+		"UserAgent":               reflect.Pointer,
+		"CAFile":                  reflect.Pointer,
+		"Insecure":                reflect.Pointer,
+		"MTU":                     reflect.Pointer,
+		"NoAutoReconnect":         reflect.Pointer,
+		"ReconnectInitialBackoff": reflect.Pointer,
+		"ReconnectMaxBackoff":     reflect.Pointer,
+		"ReconnectMaxAttempts":    reflect.Pointer,
+		"DNS":                     reflect.Pointer,
+		"WebSocket":               reflect.Pointer,
+		"WSPath":                  reflect.Pointer,
+		"WSQuery":                 reflect.Pointer,
+		"WSSubprotocol":           reflect.Pointer,
+		"WSPingInterval":          reflect.Pointer,
+		"WSFallback":              reflect.Pointer,
+	} {
+		f, ok := typ.FieldByName(field)
+		if !ok {
+			t.Errorf("ConnectRequestDTO 缺少字段 %q", field)
+			continue
+		}
+		if f.Type.Kind() != wantKind {
+			t.Errorf("ConnectRequestDTO.%s 类型 = %s, 期望指针类型", field, f.Type)
+		}
 	}
 }
 

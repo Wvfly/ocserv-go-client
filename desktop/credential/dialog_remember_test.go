@@ -98,6 +98,9 @@ func TestPersistRememberedFalseClears(t *testing.T) {
 		UserAgent: "govpn/1.9", CertFile: "/tmp/c.crt", KeyFile: "/tmp/c.key", CAFile: "/tmp/ca.crt",
 		MTU: 1400, DNS: []string{"10.0.0.1"}, Insecure: true, DTLS: true, NoAutoReconnect: true,
 		ReconnectInitialBackoff: 2, ReconnectMaxBackoff: 16, ReconnectMaxAttempts: 5,
+		// WS 高级字段一并纳入「记住凭据」的写入/清除对称断言。
+		WebSocket: true, WSPath: "/chat/", WSQuery: "q=1",
+		WSSubprotocol: "chat.v2", WSPingInterval: 12, WSNoFallback: true,
 		Remember: true,
 	}
 	if err := PersistRemembered(cred, true); err != nil {
@@ -204,6 +207,9 @@ func TestRememberedFieldsClearWriteSymmetry(t *testing.T) {
 		UserAgent: "ua", CertFile: "c", KeyFile: "k", CAFile: "ca",
 		MTU: 1400, DNS: []string{"10.0.0.1"}, Insecure: true, DTLS: true, NoAutoReconnect: true,
 		ReconnectInitialBackoff: 2, ReconnectMaxBackoff: 16, ReconnectMaxAttempts: 5,
+		// WS 高级字段一并纳入「记住凭据」的写入/清除对称断言。
+		WebSocket: true, WSPath: "/chat/", WSQuery: "q=1",
+		WSSubprotocol: "chat.v2", WSPingInterval: 12, WSNoFallback: true,
 		Remember: true,
 	}
 	if err := PersistRemembered(cred, true); err != nil {
@@ -217,6 +223,19 @@ func TestRememberedFieldsClearWriteSymmetry(t *testing.T) {
 	for key := range rememberedFields {
 		if _, ok := written[key]; !ok {
 			t.Errorf("勾选后 %q 未写入", key)
+		}
+	}
+	// WS 字段持久化断言：值必须与本次提交一致，反向字段 ws_no_fallback 保留勾选态。
+	for key, want := range map[string]string{
+		"websocket":        "true",
+		"ws_path":          `"/chat/"`,
+		"ws_query":         `"q=1"`,
+		"ws_subprotocol":   `"chat.v2"`,
+		"ws_ping_interval": "12",
+		"ws_no_fallback":   "true",
+	} {
+		if got := string(written[key]); got != want {
+			t.Errorf("WS 偏好 %s = %s, 期望 %s", key, got, want)
 		}
 	}
 	if err := PersistRemembered(cred, false); err != nil {

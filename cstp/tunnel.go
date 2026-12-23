@@ -18,6 +18,22 @@ import (
 // maxConnectErrorBody 是失败响应体的最大日志长度（ocserv 常在 503 body 中写明拒绝原因）。
 const maxConnectErrorBody = 512
 
+// Tunnel 是 session 层依赖的隧道抽象；CSTPTunnel（传统 CONNECT）与
+// WSTunnel（原生 WebSocket）均实现本接口，上层编排放不需要感知承载差异。
+type Tunnel interface {
+	ReadFrame() (*Frame, error)
+	WriteFrame(*Frame) error
+	Close() error
+	Conn() *utls.UConn
+	MTU() int
+	Kind() string
+}
+
+// 编译期断言：两种隧道都满足统一接口。
+var (
+	_ Tunnel = (*CSTPTunnel)(nil)
+)
+
 // CSTPTunnel 在一条 uTLS 连接上实现 CSTP 帧通道。
 // 读写分别加锁，避免上行/下行/心跳并发写乱序（架构 8.5）。
 type CSTPTunnel struct {

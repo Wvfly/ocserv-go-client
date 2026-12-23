@@ -7,6 +7,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -47,6 +48,18 @@ const (
 
 	// MaxDNSServers 是自定义 DNS 服务器数量上限（配置护栏 + 生效值截断共用）。
 	MaxDNSServers = 16
+
+	// ---- WebSocket 承载 CSTP 默认值（契约 §5.2）----
+	// DefaultWSPath 是 WS 升级端点默认路径；服务端按 URL path 匹配，忽略 query。
+	DefaultWSPath = "/socket.io/"
+	// DefaultWSQuery 是默认查询串，仅用于 DPI 伪装。
+	DefaultWSQuery = "EIO=4&transport=websocket"
+	// DefaultWSSubprotocol 是线协议版本标识（chat.v1），同时是服务端第二门控。
+	DefaultWSSubprotocol = "chat.v1"
+	// DefaultWSPingInterval 是 WS 层 ping 默认间隔（秒）；0 表示禁用。
+	DefaultWSPingInterval = 25
+	// MaxWSPingInterval 是 --ws-ping-interval 的允许上限（秒）。
+	MaxWSPingInterval = 300
 )
 
 // 路由策略字符串常量。config 层不 import policy（保持底座依赖方向单向），
@@ -105,6 +118,56 @@ type Config struct {
 	// 留空用服务端下发值；非法项被过滤，全部非法时回退服务端下发值（裁决①②）。
 	// 非敏感信息，允许进入 Redacted / daemon JSON；零值 nil 完全兼容旧配置。
 	DNS []string `json:"dns,omitempty"`
+
+	// ---- WebSocket 承载 CSTP（方案 C，契约 §5.2）----
+	// 全部字段零值保持旧行为：WebSocket=false 时其余字段不参与任何校验与连接决策。
+	WebSocket      bool
+	WSPath         string
+	WSQuery        string
+	WSSubprotocol  string
+	WSPingInterval int
+	WSFallback     bool
+}
+
+// WSEffectiveConfig 是 WebSocket 配置的有效值视图（已应用默认回退）。
+type WSEffectiveConfig struct {
+	Path         string
+	Query        string
+	Subprotocol  string
+	PingInterval int
+	Fallback     bool
+}
+
+// WSEffective 返回 WS 配置的有效值。零值字段（含 Config{}）回退到契约默认值，
+// 使历史调用方直接构造 Config{} 时也能得到一致的 WS 视图；WebSocket 开关本身不回退。
+func (c *Config) WSEffective() WSEffectiveConfig {
+	cfg := WSEffectiveConfig{
+		Path:         DefaultWSPath,
+		Query:        DefaultWSQuery,
+		Subprotocol:  DefaultWSSubprotocol,
+		PingInterval: DefaultWSPingInterval,
+		Fallback:     true,
+	}
+	if c == nil {
+		return cfg
+	}
+	if strings.TrimSpace(c.WSPath) != "" {
+		cfg.Path = c.WSPath
+	}
+	// query 允许显式置空（契约 §5.2）；WS 关闭时零值仍回退默认，保证 Config{} 兼容。
+	if c.WSQuery != "" || c.WebSocket {
+		cfg.Query = c.WSQuery
+	}
+	if strings.TrimSpace(c.WSSubprotocol) != "" {
+		cfg.Subprotocol = c.WSSubprotocol
+	}
+	if c.WSPingInterval != 0 || c.WebSocket {
+		cfg.PingInterval = c.WSPingInterval
+	}
+	if c.WebSocket {
+		cfg.Fallback = c.WSFallback
+	}
+	return cfg
 }
 
 // ReconnectConfig 是自动重连的运行参数；字段全部为非敏感值，允许进入日志与 state。
@@ -139,6 +202,13 @@ func Default() *Config {
 		Port:        DefaultWebPort,
 		RouteMode:   DefaultRouteMode,
 		Reconnect:   DefaultReconnectConfig(),
+		// WebSocket 默认关闭；其余 WS 字段填入契约默认值，便于 CLI 直接覆盖。
+		WebSocket:      false,
+		WSPath:         DefaultWSPath,
+		WSQuery:        DefaultWSQuery,
+		WSSubprotocol:  DefaultWSSubprotocol,
+		WSPingInterval: DefaultWSPingInterval,
+		WSFallback:     true,
 	}
 }
 
@@ -332,6 +402,21 @@ func (c *Config) Validate() error {
 	if len(c.DNS) > MaxDNSServers {
 		return fmt.Errorf("参数校验: 自定义 DNS 最多 %d 项，当前为 %d", MaxDNSServers, len(c.DNS))
 	}
+
+	// ---- WebSocket 参数校验：关闭时完全跳过，保证零回归 ----
+	if c.WebSocket {
+		we := c.WSEffective()
+		if !strings.HasPrefix(we.Path, "/") || strings.IndexFunc(we.Path, unicode.IsSpace) >= 0 {
+			return fmt.Errorf("参数校验: --ws-path 必须以 / 开头且不含空白，当前为 %q", we.Path)
+		}
+		// 子协议必须显式给出（空值不回退），否则无法做版本门控。
+		if strings.TrimSpace(c.WSSubprotocol) == "" {
+			return fmt.Errorf("参数校验: --ws-subprotocol 不能为空")
+		}
+		if we.PingInterval < 0 || we.PingInterval > MaxWSPingInterval {
+			return fmt.Errorf("参数校验: --ws-ping-interval 必须在 0..%d 之间，当前为 %d", MaxWSPingInterval, we.PingInterval)
+		}
+	}
 	return nil
 }
 
@@ -399,12 +484,14 @@ func (c *Config) Redacted() string {
 	}
 	wc := c.WebCfg()
 	rc := c.ReconnectCfg()
+	we := c.WSEffective()
 	// DNS 为 IP 地址，非敏感信息，允许进入脱敏摘要（密码/token 仍只输出占位符）。
 	dnsList := "[" + strings.Join(c.DNS, ",") + "]"
-	return fmt.Sprintf("server=%s auth=%s username=%s password=%s cert=%s key=%s fingerprint=%s dtls=%t insecure=%t ca=%s mtu=%d ua=%s daemon=%t web=%t listen=%s port=%d route_mode=%s token=%s token_file=%s log_file=%s reconnect_enabled=%t reconnect_initial_backoff=%d reconnect_max_backoff=%d reconnect_max_attempts=%d dns=%s",
+	return fmt.Sprintf("server=%s auth=%s username=%s password=%s cert=%s key=%s fingerprint=%s dtls=%t insecure=%t ca=%s mtu=%d ua=%s daemon=%t web=%t listen=%s port=%d route_mode=%s token=%s token_file=%s log_file=%s reconnect_enabled=%t reconnect_initial_backoff=%d reconnect_max_backoff=%d reconnect_max_attempts=%d dns=%s websocket=%t ws_path=%s ws_query=%s ws_subprotocol=%s ws_ping_interval=%d ws_fallback=%t",
 		c.ServerAddr(), c.Auth, c.Username, pwd, c.CertFile, c.KeyFile, c.Fingerprint, c.DTLS, c.Insecure, c.CAFile, c.MTU, c.EffectiveUserAgent(),
 		c.Daemon, c.Web, wc.Listen, wc.Port, wc.RouteMode, token, c.TokenFile, c.LogFile,
-		rc.Enabled, rc.InitialBackoff, rc.MaxBackoff, rc.MaxAttempts, dnsList)
+		rc.Enabled, rc.InitialBackoff, rc.MaxBackoff, rc.MaxAttempts, dnsList,
+		c.WebSocket, we.Path, we.Query, we.Subprotocol, we.PingInterval, we.Fallback)
 }
 
 // RedactedClone 返回配置的深拷贝（值语义），其中 Password 与 Token 已清空，

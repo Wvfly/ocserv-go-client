@@ -3,6 +3,7 @@ package credential
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"log/slog"
@@ -194,8 +195,91 @@ func HandleRawMessage(window application.Window, message string, _ *application.
 	go submitLoginDirectly(credentials, window)
 }
 
-// submitLoginDirectly 处理登录首屏表单的直接提交：补足偏好默认值、IPC 投递密码、
-// 清空本地密码、再发不含密码的 POST /api/connect。状态页切换由壳侧状态轮询负责。
+// 后端就绪等待参数与依赖均可注入，便于单测零等待并断言提示文案；生产默认与
+// desktop/app.go 的 backendReadyTimeout=15s、200ms 轮询保持一致。
+var (
+	backendReadyTimeout      = 15 * time.Second
+	backendReadyPollInterval = 200 * time.Millisecond
+	readBackendMarker        = attach.ReadMarker
+	checkBackendAlive        = attach.Alive
+	showBackendWaitMessage   = showLoginErrorOnWindow
+	showDirectLoginError     = showLoginErrorOnWindow
+	backendLogHint           = defaultBackendLogHint
+	directSendCredential     = sendCredential
+	directPostConnect        = postConnect
+)
+
+// backendWaitMessage 是等待系统密码框授权期间展示在登录卡片内的提示。
+const backendWaitMessage = "正在等待管理后端就绪，请在系统密码框中授权…"
+
+// defaultBackendLogHint 返回运行时推导的两份日志文件路径，避免硬编码用户名或绝对路径。
+func defaultBackendLogHint() string {
+	base, err := os.UserConfigDir()
+	if err != nil || strings.TrimSpace(base) == "" {
+		home, homeErr := os.UserHomeDir()
+		if homeErr != nil || strings.TrimSpace(home) == "" {
+			home = "."
+		}
+		base = filepath.Join(home, ".config")
+	}
+	dir := filepath.Join(base, "govpn")
+	return fmt.Sprintf("%s 与 %s", filepath.Join(dir, "ui-daemon.log"), filepath.Join(dir, "desktop.log"))
+}
+
+// backendErrorSummary 将底层 Go 错误收敛为不含路径的用户可读摘要，
+// 避免把 "/Users/<user>/Library/... no such file or directory" 直接抛给用户。
+func backendErrorSummary(err error) string {
+	if err == nil {
+		return "标记文件尚未生成"
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "no such file"), strings.Contains(msg, "not exist"),
+		strings.Contains(msg, "does not exist"):
+		return "标记文件尚未生成"
+	case strings.Contains(msg, "permission"):
+		return "标记文件无访问权限"
+	case strings.Contains(msg, "非法"), strings.Contains(msg, "invalid"), strings.Contains(msg, "pid"):
+		return "标记文件内容非法"
+	default:
+		return "标记文件读取失败"
+	}
+}
+
+// backendNotReadyMessage 构造超时后的可操作提示：错误摘要 + 密码框授权提示 + 日志路径。
+func backendNotReadyMessage(err error) string {
+	return fmt.Sprintf(
+		"管理后端尚未就绪（%s）。请在弹出的系统授权框（macOS 系统密码框 / Windows UAC）中完成提权后重试；若仍失败，请查看日志：%s。",
+		backendErrorSummary(err), backendLogHint())
+}
+
+// waitForBackendReady 轮询等待提权后端写出有效 marker 并通过 HTTP /api/status 判活。
+// 期间通过 showBackendWaitMessage 提示用户授权；ctx 超时或取消时返回带日志路径的可操作错误。
+func waitForBackendReady(ctx context.Context, window application.Window, initialErr error) (*attach.BackendInfo, error) {
+	showBackendWaitMessage(window, backendWaitMessage)
+	lastErr := initialErr
+	for {
+		info, err := readBackendMarker()
+		if err == nil && info != nil && info.PID > 0 && checkBackendAlive(ctx, info.Port) {
+			return info, nil
+		}
+		if err != nil {
+			lastErr = err
+		} else if info == nil || info.PID <= 0 {
+			lastErr = fmt.Errorf("ui-daemon 标记文件内容非法")
+		}
+		timer := time.NewTimer(backendReadyPollInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, errors.New(backendNotReadyMessage(lastErr))
+		case <-timer.C:
+		}
+	}
+}
+
+// submitLoginDirectly 处理登录首屏表单的直接提交：补足偏好默认值、等待提权后端就绪、
+// IPC 投递密码、清空本地密码、再发不含密码的 POST /api/connect。状态页切换由壳侧状态轮询负责。
 // 同步失败通过 window 事件把原因送到登录卡片内嵌提示条（不再弹模态框）。
 func submitLoginDirectly(credentials Credentials, window application.Window) {
 	if !directSubmitMu.TryLock() {
@@ -207,23 +291,32 @@ func submitLoginDirectly(credentials Credentials, window application.Window) {
 	prefs := loadPrefs()
 	fillFromPrefs(&credentials, prefs)
 
-	info, err := attach.ReadMarker()
-	if err != nil || info == nil || info.PID <= 0 {
-		slog.Error("登录提交失败", "err", err)
-		showLoginErrorOnWindow(window, fmt.Sprintf("管理后端尚未就绪，无法连接: %v", err))
-		return
+	info, err := readBackendMarker()
+	if err == nil && (info == nil || info.PID <= 0) {
+		err = fmt.Errorf("ui-daemon 标记文件内容非法")
 	}
-	if err := sendCredential(info.PID, credentials); err != nil {
+	if err != nil {
+		slog.Warn("管理后端标记暂未就绪，等待提权后端启动", "err", err)
+		waitCtx, cancel := context.WithTimeout(context.Background(), backendReadyTimeout)
+		defer cancel()
+		info, err = waitForBackendReady(waitCtx, window, err)
+		if err != nil {
+			slog.Error("登录提交失败", "err", err)
+			showDirectLoginError(window, err.Error())
+			return
+		}
+	}
+	if err := directSendCredential(info.PID, credentials); err != nil {
 		slog.Error("登录提交失败", "err", err)
-		showLoginErrorOnWindow(window, err.Error())
+		showDirectLoginError(window, err.Error())
 		return
 	}
 	// 连接成功后才落盘凭据：先保留一份含原始密码的副本，随后清空对外可见的密码。
 	rememberCreds := credentials
 	credentials.Password = ""
-	if err := postConnect(credentials, prefs); err != nil {
+	if err := directPostConnect(credentials, prefs); err != nil {
 		slog.Error("登录提交失败", "err", err)
-		showLoginErrorOnWindow(window, err.Error())
+		showDirectLoginError(window, err.Error())
 		return
 	}
 	// 记住偏好写入失败只告警，不回滚已经成功的连接。

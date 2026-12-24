@@ -81,3 +81,56 @@ func TestShellQuoteRejectsUnquotedSpaces(t *testing.T) {
 		t.Errorf("shellQuote(\"\") = %q，期望 %q", got, want)
 	}
 }
+
+// TestNohupCommandAppendsLogWithSpaces 验证含空格日志路径被整体加单引号且追写重定向正确。
+func TestNohupCommandAppendsLogWithSpaces(t *testing.T) {
+	const logPath = "/Users/test user/Library/Application Support/govpn/ui-daemon.log"
+	got := nohupCommand("/Applications/GoVPN.app/Contents/MacOS/govpn", []string{"ui-daemon"}, logPath)
+	want := "nohup '/Applications/GoVPN.app/Contents/MacOS/govpn' 'ui-daemon' >> " +
+		"'/Users/test user/Library/Application Support/govpn/ui-daemon.log' 2>&1 &"
+	if got != want {
+		t.Fatalf("nohupCommand = %q，期望 %q", got, want)
+	}
+	if strings.Contains(got, "/dev/null") {
+		t.Error("日志路径非空时不应丢弃输出到 /dev/null")
+	}
+}
+
+// TestNohupCommandEmptyLogPathKeepsDevNull 验证 logPath 为空时保持旧行为。
+func TestNohupCommandEmptyLogPathKeepsDevNull(t *testing.T) {
+	got := nohupCommand("/opt/govpn/govpn", []string{"ui-daemon", "--quiet"}, "")
+	want := "nohup '/opt/govpn/govpn' 'ui-daemon' '--quiet' >/dev/null 2>&1 &"
+	if got != want {
+		t.Fatalf("nohupCommand = %q，期望 %q", got, want)
+	}
+}
+
+// TestAppleScriptQuoteEscapesBackslashAndDoubleQuote 验证 do shell script 字面量转义顺序。
+func TestAppleScriptQuoteEscapesBackslashAndDoubleQuote(t *testing.T) {
+	in := `env A='C:\Program Files\app' echo "ok"`
+	want := `env A='C:\\Program Files\\app' echo \"ok\"`
+	if got := appleScriptQuote(in); got != want {
+		t.Fatalf("appleScriptQuote = %q，期望 %q", got, want)
+	}
+}
+
+// TestLaunchShellCommandAppleScriptEscaping 验证 env 前缀 + 含空格日志命令经
+// AppleScript 转义后仍保留完整单引号路径与追写重定向。
+func TestLaunchShellCommandAppleScriptEscaping(t *testing.T) {
+	const configDir = "/Users/test user/Library/Application Support/govpn"
+	const statePath = "/var/run/govpn/state.json"
+	const logPath = configDir + "/ui-daemon.log"
+	tokens := append(buildEnvPrefix(configDir, statePath, 501, 20),
+		nohupCommand("/Applications/GoVPN.app/Contents/MacOS/govpn", []string{"ui-daemon"}, logPath))
+	shellCmd := strings.Join(tokens, " ")
+	script := `do shell script "` + appleScriptQuote(shellCmd) + `" with administrator privileges`
+	for _, want := range []string{
+		"GOVPN_UI_CONFIG_DIR='/Users/test user/Library/Application Support/govpn'",
+		"GOVPN_STATE_PATH='/var/run/govpn/state.json'",
+		">> '/Users/test user/Library/Application Support/govpn/ui-daemon.log' 2>&1 &",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("AppleScript 命令缺少 %q: %s", want, script)
+		}
+	}
+}

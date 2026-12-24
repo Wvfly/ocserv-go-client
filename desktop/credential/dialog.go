@@ -3,6 +3,7 @@ package credential
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"log/slog"
@@ -194,8 +195,91 @@ func HandleRawMessage(window application.Window, message string, _ *application.
 	go submitLoginDirectly(credentials, window)
 }
 
-// submitLoginDirectly 处理登录首屏表单的直接提交：补足偏好默认值、IPC 投递密码、
-// 清空本地密码、再发不含密码的 POST /api/connect。状态页切换由壳侧状态轮询负责。
+// 后端就绪等待参数与依赖均可注入，便于单测零等待并断言提示文案；生产默认与
+// desktop/app.go 的 backendReadyTimeout=15s、200ms 轮询保持一致。
+var (
+	backendReadyTimeout      = 15 * time.Second
+	backendReadyPollInterval = 200 * time.Millisecond
+	readBackendMarker        = attach.ReadMarker
+	checkBackendAlive        = attach.Alive
+	showBackendWaitMessage   = showLoginErrorOnWindow
+	showDirectLoginError     = showLoginErrorOnWindow
+	backendLogHint           = defaultBackendLogHint
+	directSendCredential     = sendCredential
+	directPostConnect        = postConnect
+)
+
+// backendWaitMessage 是等待系统密码框授权期间展示在登录卡片内的提示。
+const backendWaitMessage = "正在等待管理后端就绪，请在系统密码框中授权…"
+
+// defaultBackendLogHint 返回运行时推导的两份日志文件路径，避免硬编码用户名或绝对路径。
+func defaultBackendLogHint() string {
+	base, err := os.UserConfigDir()
+	if err != nil || strings.TrimSpace(base) == "" {
+		home, homeErr := os.UserHomeDir()
+		if homeErr != nil || strings.TrimSpace(home) == "" {
+			home = "."
+		}
+		base = filepath.Join(home, ".config")
+	}
+	dir := filepath.Join(base, "govpn")
+	return fmt.Sprintf("%s 与 %s", filepath.Join(dir, "ui-daemon.log"), filepath.Join(dir, "desktop.log"))
+}
+
+// backendErrorSummary 将底层 Go 错误收敛为不含路径的用户可读摘要，
+// 避免把 "/Users/<user>/Library/... no such file or directory" 直接抛给用户。
+func backendErrorSummary(err error) string {
+	if err == nil {
+		return "标记文件尚未生成"
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "no such file"), strings.Contains(msg, "not exist"),
+		strings.Contains(msg, "does not exist"):
+		return "标记文件尚未生成"
+	case strings.Contains(msg, "permission"):
+		return "标记文件无访问权限"
+	case strings.Contains(msg, "非法"), strings.Contains(msg, "invalid"), strings.Contains(msg, "pid"):
+		return "标记文件内容非法"
+	default:
+		return "标记文件读取失败"
+	}
+}
+
+// backendNotReadyMessage 构造超时后的可操作提示：错误摘要 + 密码框授权提示 + 日志路径。
+func backendNotReadyMessage(err error) string {
+	return fmt.Sprintf(
+		"管理后端尚未就绪（%s）。请在弹出的系统授权框（macOS 系统密码框 / Windows UAC）中完成提权后重试；若仍失败，请查看日志：%s。",
+		backendErrorSummary(err), backendLogHint())
+}
+
+// waitForBackendReady 轮询等待提权后端写出有效 marker 并通过 HTTP /api/status 判活。
+// 期间通过 showBackendWaitMessage 提示用户授权；ctx 超时或取消时返回带日志路径的可操作错误。
+func waitForBackendReady(ctx context.Context, window application.Window, initialErr error) (*attach.BackendInfo, error) {
+	showBackendWaitMessage(window, backendWaitMessage)
+	lastErr := initialErr
+	for {
+		info, err := readBackendMarker()
+		if err == nil && info != nil && info.PID > 0 && checkBackendAlive(ctx, info.Port) {
+			return info, nil
+		}
+		if err != nil {
+			lastErr = err
+		} else if info == nil || info.PID <= 0 {
+			lastErr = fmt.Errorf("ui-daemon 标记文件内容非法")
+		}
+		timer := time.NewTimer(backendReadyPollInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, errors.New(backendNotReadyMessage(lastErr))
+		case <-timer.C:
+		}
+	}
+}
+
+// submitLoginDirectly 处理登录首屏表单的直接提交：补足偏好默认值、等待提权后端就绪、
+// IPC 投递密码、清空本地密码、再发不含密码的 POST /api/connect。状态页切换由壳侧状态轮询负责。
 // 同步失败通过 window 事件把原因送到登录卡片内嵌提示条（不再弹模态框）。
 func submitLoginDirectly(credentials Credentials, window application.Window) {
 	if !directSubmitMu.TryLock() {
@@ -207,23 +291,32 @@ func submitLoginDirectly(credentials Credentials, window application.Window) {
 	prefs := loadPrefs()
 	fillFromPrefs(&credentials, prefs)
 
-	info, err := attach.ReadMarker()
-	if err != nil || info == nil || info.PID <= 0 {
-		slog.Error("登录提交失败", "err", err)
-		showLoginErrorOnWindow(window, fmt.Sprintf("管理后端尚未就绪，无法连接: %v", err))
-		return
+	info, err := readBackendMarker()
+	if err == nil && (info == nil || info.PID <= 0) {
+		err = fmt.Errorf("ui-daemon 标记文件内容非法")
 	}
-	if err := sendCredential(info.PID, credentials); err != nil {
+	if err != nil {
+		slog.Warn("管理后端标记暂未就绪，等待提权后端启动", "err", err)
+		waitCtx, cancel := context.WithTimeout(context.Background(), backendReadyTimeout)
+		defer cancel()
+		info, err = waitForBackendReady(waitCtx, window, err)
+		if err != nil {
+			slog.Error("登录提交失败", "err", err)
+			showDirectLoginError(window, err.Error())
+			return
+		}
+	}
+	if err := directSendCredential(info.PID, credentials); err != nil {
 		slog.Error("登录提交失败", "err", err)
-		showLoginErrorOnWindow(window, err.Error())
+		showDirectLoginError(window, err.Error())
 		return
 	}
 	// 连接成功后才落盘凭据：先保留一份含原始密码的副本，随后清空对外可见的密码。
 	rememberCreds := credentials
 	credentials.Password = ""
-	if err := postConnect(credentials, prefs); err != nil {
+	if err := directPostConnect(credentials, prefs); err != nil {
 		slog.Error("登录提交失败", "err", err)
-		showLoginErrorOnWindow(window, err.Error())
+		showDirectLoginError(window, err.Error())
 		return
 	}
 	// 记住偏好写入失败只告警，不回滚已经成功的连接。
@@ -343,6 +436,9 @@ type localPrefs struct {
 	WSPingInterval int    `json:"ws_ping_interval,omitempty"`
 	WSNoFallback   bool   `json:"ws_no_fallback,omitempty"`
 
+	// ALPNMode 是 TLS ALPN/ALPS 模式偏好（browser / http1），空串表示默认 browser。
+	ALPNMode string `json:"alpn_mode,omitempty"`
+
 	// Remember 表示用户勾选了「记住凭据」：地址、用户名、密码会被加密持久化。
 	Remember bool `json:"remember,omitempty"`
 }
@@ -378,6 +474,9 @@ type connectBody struct {
 	WSSubprotocol  *string `json:"ws_subprotocol,omitempty"`
 	WSPingInterval *int    `json:"ws_ping_interval,omitempty"`
 	WSFallback     *bool   `json:"ws_fallback,omitempty"`
+
+	// ALPNMode 三态指针：无条件下发，空串视为默认 browser（让后端收敛回原版指纹）。
+	ALPNMode *string `json:"alpn_mode,omitempty"`
 }
 
 // firstNonEmpty 返回首个非空字符串，用于表单值回退到偏好值。
@@ -420,6 +519,7 @@ func fillFromPrefs(c *Credentials, _ localPrefs) {
 	c.WSPath = strings.TrimSpace(c.WSPath)
 	c.WSQuery = strings.TrimSpace(c.WSQuery)
 	c.WSSubprotocol = strings.TrimSpace(c.WSSubprotocol)
+	c.ALPNMode = strings.TrimSpace(c.ALPNMode)
 	c.Theme = normalizeTheme(c.Theme)
 }
 
@@ -465,6 +565,7 @@ func buildConnectBody(credentials Credentials, _ localPrefs) connectBody {
 		ReconnectMaxBackoff:     &credentials.ReconnectMaxBackoff,
 		ReconnectMaxAttempts:    &credentials.ReconnectMaxAttempts,
 		WebSocket:               &credentials.WebSocket,
+		ALPNMode:                &credentials.ALPNMode,
 	}
 	if credentials.WebSocket {
 		body.WSPath = trimmedPtr(credentials.WSPath)
@@ -522,7 +623,7 @@ func loadPrefs() localPrefs {
 	stringFields := []*string{
 		&prefs.Server, &prefs.Username, &prefs.RouteMode, &prefs.Auth, &prefs.Fingerprint,
 		&prefs.UserAgent, &prefs.CertFile, &prefs.KeyFile, &prefs.CAFile,
-		&prefs.WSPath, &prefs.WSQuery, &prefs.WSSubprotocol,
+		&prefs.WSPath, &prefs.WSQuery, &prefs.WSSubprotocol, &prefs.ALPNMode,
 	}
 	for _, field := range stringFields {
 		*field = strings.TrimSpace(*field)
@@ -707,6 +808,7 @@ var rememberedFields = map[string]func(Credentials) any{
 	"ws_ping_interval": func(c Credentials) any { return c.WSPingInterval },
 	// 反向字段：勾选「禁用降级」才持久化，未勾选删键 → 下次默认允许降级。
 	"ws_no_fallback": func(c Credentials) any { return c.WSNoFallback },
+	"alpn_mode":      func(c Credentials) any { return c.ALPNMode },
 }
 
 // applyRememberFields 把凭据里的非敏感字段以 JSON RawMessage 写入 stored。
@@ -807,6 +909,11 @@ func selected(value string, current string) string {
 	return ""
 }
 
+// selectedAttr 与 selected 同义，供新增选项以「当前值来自偏好、先转义再比较」的方式使用。
+func selectedAttr(value string, current string) string {
+	return selected(value, current)
+}
+
 // checkedAttr 生成勾选属性。
 func checkedAttr(checked bool) string {
 	if checked {
@@ -848,6 +955,12 @@ func renderDialogHTMLWithWindow(prefs localPrefs, windowKind string) string {
 		}
 	}
 	rememberChecked := checkedAttr(prefs.Remember)
+	// 空偏好视为默认 browser；来自偏好文件的值先做 HTML 转义再参与选中态渲染。
+	alpnCurrent := prefs.ALPNMode
+	if strings.TrimSpace(alpnCurrent) == "" {
+		alpnCurrent = config.DefaultALPNMode
+	}
+	alpnCurrent = html.EscapeString(alpnCurrent)
 	return `<!DOCTYPE html>
 <html lang="zh-CN" style="--accent:` + themeAccent(theme) + `">
 <head>
@@ -856,8 +969,8 @@ func renderDialogHTMLWithWindow(prefs localPrefs, windowKind string) string {
 <style>
   :root{--bg:#F5F1E9;--card:#FDFBF6;--input:#F0EADF;--border:#E4DCCD;--text:#292524;--muted:#57534E;--faint:#8A8172}
   *{box-sizing:border-box}
-  html,body{margin:0;min-height:100%;background:var(--bg);color:var(--text);font-family:"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;font-size:13px}
-  .wrap{display:block;background:var(--bg);padding:14px 16px}
+  html,body{height:100%;margin:0;min-height:100%;overflow:hidden;background:var(--bg);color:var(--text);font-family:"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;font-size:13px}
+  .wrap{display:block;height:100%;overflow-y:auto;overscroll-behavior:contain;background:var(--bg);padding:14px 16px}
   .card{background:var(--card);border:1px solid var(--border);border-radius:6px;padding:16px 18px;width:100%;max-width:none;box-sizing:border-box}
   .head{display:flex;align-items:flex-start;gap:12px;margin-bottom:18px}
   .head svg{width:30px;height:30px;flex:none;margin-top:2px}
@@ -920,6 +1033,10 @@ func renderDialogHTMLWithWindow(prefs localPrefs, windowKind string) string {
           <option value="global_exclude_lan"` + selected("global_exclude_lan", prefs.RouteMode) + `>全局排除局域网</option>
           <option value="global_exclude_custom"` + selected("global_exclude_custom", prefs.RouteMode) + `>全局排除自定义</option>
           <option value="custom"` + selected("custom", prefs.RouteMode) + `>自定义</option>
+        </select></label>
+        <label class="field full"><span class="label">TLS ALPN/ALPS 模式</span><select id="alpnMode" data-alpn-pref="` + alpnCurrent + `">
+          <option value="` + config.ALPNModeBrowser + `"` + selectedAttr(config.ALPNModeBrowser, alpnCurrent) + `>browser（保留浏览器原版指纹，默认）</option>
+          <option value="` + config.ALPNModeHTTP1 + `"` + selectedAttr(config.ALPNModeHTTP1, alpnCurrent) + `>http1（强制 http/1.1，适配服务端套 CDN）</option>
         </select></label>
         <label class="field"><span class="label">MTU</span><input id="mtu" type="number" min="0"` + inputTextCorrectionAttrs + ` value="` + intAttr(prefs.MTU) + `" placeholder="默认"></label>
         <label class="check"><input id="dtls" type="checkbox"` + checkedAttr(prefs.DTLS) + `><span>启用 DTLS</span></label>
@@ -1034,6 +1151,7 @@ func renderDialogHTMLWithWindow(prefs localPrefs, windowKind string) string {
       ws_subprotocol: val("wsSubprotocol"),
       ws_ping_interval: num("wsPingInterval"),
       ws_no_fallback: checked("wsNoFallback"),
+      alpn_mode: val("alpnMode"),
       theme: currentTheme
     });
   }
@@ -1053,15 +1171,15 @@ func renderDialogHTMLWithWindow(prefs localPrefs, windowKind string) string {
     }
   };
   applyTheme(currentTheme, false);
-  // 只有主窗口登录页会请求改变主窗口高度：折叠 440x540、展开 440x900
-  // （高级区新增 6 个 WS 控件后需要更高展开区，toggle 逻辑本身不变）。
+  // 只有主窗口登录页会请求改变主窗口高度：折叠 440x540、展开 440x640
+  // （展开高度与凭据弹窗一致，超出视口的内容由 .wrap 滚动容器承接）。
   // 凭据弹窗复用同一份 HTML，但不应改变背后的状态窗尺寸。
   if (document.body.getAttribute("data-window") === "main") {
     var advanced = document.getElementById("advanced");
     if (advanced) {
       advanced.addEventListener("toggle", function () {
         var w = 440;
-        var h = advanced.open ? 900 : 540;
+        var h = advanced.open ? 640 : 540;
         if (window._wails && typeof window._wails.invoke === "function") {
           window._wails.invoke("govpn:size:" + w + ":" + h);
         }

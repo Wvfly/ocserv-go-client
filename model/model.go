@@ -169,6 +169,9 @@ type ConnectRequestDTO struct {
 	WSSubprotocol  *string `json:"ws_subprotocol,omitempty"`
 	WSPingInterval *int    `json:"ws_ping_interval,omitempty"` // &0=显式禁用心跳
 	WSFallback     *bool   `json:"ws_fallback,omitempty"`      // &false=显式关闭降级
+
+	// ALPNMode 三态指针：nil=沿用基础配置；&"browser"/&""=浏览器原版指纹；&"http1"=收敛 http/1.1。
+	ALPNMode *string `json:"alpn_mode,omitempty"`
 }
 
 // ThemeDTO 是 GET/POST /api/theme 的请求/响应 data（四套主题之一）。

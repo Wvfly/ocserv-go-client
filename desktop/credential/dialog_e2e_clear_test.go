@@ -16,10 +16,10 @@ import (
 
 // wireClearAdvancedFields 是「用户清空 DNS/UserAgent、取消所有勾选、MTU 留空」时
 // buildConnectBody 的精确 JSON 序列化结果（ui/manager_clear_e2e_test.go 逐字复用）。
-const wireClearAdvancedFields = `{"server":"vpn.example.com","username":"alice","cert_file":"","key_file":"","user_agent":"","ca_file":"","insecure":false,"mtu":0,"dtls":false,"dns":[],"no_auto_reconnect":false,"reconnect_initial_backoff":0,"reconnect_max_backoff":0,"reconnect_max_attempts":0,"websocket":false}`
+const wireClearAdvancedFields = `{"server":"vpn.example.com","username":"alice","cert_file":"","key_file":"","user_agent":"","ca_file":"","insecure":false,"mtu":0,"dtls":false,"dns":[],"no_auto_reconnect":false,"reconnect_initial_backoff":0,"reconnect_max_backoff":0,"reconnect_max_attempts":0,"websocket":false,"alpn_mode":""}`
 
 // wireFillAdvancedFields 是「用户新填入 DNS 并勾选 Insecure」时的精确 JSON 序列化结果。
-const wireFillAdvancedFields = `{"server":"vpn.example.com","username":"alice","cert_file":"","key_file":"","user_agent":"","ca_file":"","insecure":true,"mtu":0,"dtls":false,"dns":["1.1.1.1"],"no_auto_reconnect":false,"reconnect_initial_backoff":0,"reconnect_max_backoff":0,"reconnect_max_attempts":0,"websocket":false}`
+const wireFillAdvancedFields = `{"server":"vpn.example.com","username":"alice","cert_file":"","key_file":"","user_agent":"","ca_file":"","insecure":true,"mtu":0,"dtls":false,"dns":["1.1.1.1"],"no_auto_reconnect":false,"reconnect_initial_backoff":0,"reconnect_max_backoff":0,"reconnect_max_attempts":0,"websocket":false,"alpn_mode":""}`
 
 func tempPrefsForE2E(t *testing.T) {
 	t.Helper()
@@ -88,6 +88,9 @@ func TestE2EClearAdvancedFieldsDesktopToDTO(t *testing.T) {
 	}
 	if req.WebSocket == nil || *req.WebSocket {
 		t.Errorf("DTO.WebSocket 应为显式 &false, 实际 %v", req.WebSocket)
+	}
+	if req.ALPNMode == nil || *req.ALPNMode != "" {
+		t.Errorf("DTO.ALPNMode 应为显式空串（视为默认 browser）, 实际 %v", req.ALPNMode)
 	}
 	if req.WSPath != nil || req.WSQuery != nil || req.WSSubprotocol != nil ||
 		req.WSPingInterval != nil || req.WSFallback != nil {

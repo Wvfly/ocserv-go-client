@@ -200,6 +200,10 @@ func (m *Manager) Connect(ctx context.Context, req model.ConnectRequestDTO) mode
 	if req.WSFallback != nil {
 		cfg.WSFallback = *req.WSFallback
 	}
+	// ALPN 三态指针：nil=沿用基础配置；非 nil 即写回（含显式空串，由 Validate/tlsutil 视为 browser）。
+	if req.ALPNMode != nil {
+		cfg.ALPNMode = *req.ALPNMode
+	}
 	if err := cfg.Validate(); err != nil {
 		return model.ConnectResultDTO{
 			Status: "failed", Message: reconnect.SanitizeReason(err.Error()), PID: m.pid,

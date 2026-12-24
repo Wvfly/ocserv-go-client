@@ -102,7 +102,7 @@ func TestConnectBodyJSONTagsMatchContract(t *testing.T) {
 		"dtls", "dns", "no_auto_reconnect",
 		"reconnect_initial_backoff", "reconnect_max_backoff", "reconnect_max_attempts",
 		"websocket", "ws_path", "ws_query", "ws_subprotocol",
-		"ws_ping_interval", "ws_fallback",
+		"ws_ping_interval", "ws_fallback", "alpn_mode",
 	}
 	got := make(map[string]bool)
 	typ := reflect.TypeOf(connectBody{})
@@ -291,7 +291,7 @@ func TestRenderLoginHTMLAdvancedResize(t *testing.T) {
 		`"govpn:size:" + w + ":" + h`,
 		`var w = 440;`,
 		`addEventListener("toggle"`,
-		`advanced.open ? 900 : 540`,
+		`advanced.open ? 640 : 540`,
 		"window._wails && typeof window._wails.invoke === \"function\"",
 	} {
 		if !strings.Contains(mainHTML, token) {

@@ -34,6 +34,7 @@ func TestConnectRequestDTOAdvancedFieldContract(t *testing.T) {
 		"WSSubprotocol":           "ws_subprotocol",
 		"WSPingInterval":          "ws_ping_interval",
 		"WSFallback":              "ws_fallback",
+		"ALPNMode":                "alpn_mode",
 	}
 	typ := reflect.TypeOf(model.ConnectRequestDTO{})
 	for field, tag := range want {
@@ -54,8 +55,8 @@ func TestConnectRequestDTOAdvancedFieldContract(t *testing.T) {
 			t.Errorf("ConnectRequestDTO.%s json tag %q 缺少 omitempty（空值会覆盖 daemon 配置）", field, full)
 		}
 	}
-	if len(want) != 17 {
-		t.Fatalf("守护字段数应为 17，实际 %d", len(want))
+	if len(want) != 18 {
+		t.Fatalf("守护字段数应为 18，实际 %d", len(want))
 	}
 	// 三态指针语义：nil=未指定；非 nil=用户明确值（含空串/空列表/0/false），
 	// 必须能被 omitempty 正常下发，否则清空字段会被吞掉并粘住上一轮配置。
@@ -78,6 +79,7 @@ func TestConnectRequestDTOAdvancedFieldContract(t *testing.T) {
 		"WSSubprotocol":           reflect.Pointer,
 		"WSPingInterval":          reflect.Pointer,
 		"WSFallback":              reflect.Pointer,
+		"ALPNMode":                reflect.Pointer,
 	} {
 		f, ok := typ.FieldByName(field)
 		if !ok {

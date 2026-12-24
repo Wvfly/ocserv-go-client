@@ -9,6 +9,13 @@
 #   实测配方：Go 1.22.5（minos=amd64 10.13.0，且不含该符号）+ purego 无 cgo
 #   交叉编译 Wails v3 桌面壳；在 Windows 上即可完成，无需 macOS 主机。
 #
+#   注意：.app 内除了桌面壳 govpn-desktop，还有一份同目录的提权后端 govpn
+#   （ui-daemon 子命令）。两者都必须用 Go 1.22.5 编译：若后端误用 Go 1.26
+#   标准版，10.13 上点登录会报 `dyld: Symbol not found:
+#   _SecTrustCopyCertificateChain`，桌面壳日志则表现为「管理后端尚未就绪」。
+#   因此本脚本第 5 步同时用 GO_LEGACY 编译桌面壳与提权后端，第 6/7 步对两者
+#   都做 Mach-O 自检；绝不再静默回落到 build/govpn-darwin-amd64 标准后端。
+#
 #   Wails v3.1.0 是为 Go 1.26 编写的，仅 patch 两个 .go 文件不够：其 go.mod
 #   声明 `go 1.26.0` + `toolchain go1.26.10`，并要求 purego v0.11.1 /
 #   x/sys v0.48.0 / x/term v0.46.0 / x/tools v0.49.0（均为 go>=1.25），
@@ -49,8 +56,9 @@
 #                 不存在时回退 PATH 中的 go 并校验版本必须是 1.22.x。
 #   WAILS_VERSION : 被 patch 的 Wails 版本，默认 v3.1.0。
 #   purego 版本固定 v0.10.1（第三处 patch 针对该版本，不提供覆盖变量）。
-#   DAEMON_BIN  : 已构建好的 darwin/amd64 提权后端 govpn 路径；留空则先找
-#                 build/govpn-darwin-amd64，再尝试从 dist/govpn-macos-amd64.zip 解出。
+#   DAEMON_BIN  : 已构建好的 darwin/amd64 legacy 兼容提权后端 govpn 路径；
+#                 留空则使用本脚本第 5 步用 GO_LEGACY 编译的后端。
+#                 无论来源，VERIFY=1 时都会校验其 minos 与 dyld 符号。
 #   MAKE_ZIP    : 1 生成 zip（默认），0 不生成。
 #   VERIFY      : 1 做 Mach-O minos / 符号自检（默认），0 跳过。
 #   CLEAN_WORKDIR : 1 结束时删除临时源码副本（默认）；0 保留以便排查构建失败。
@@ -292,17 +300,30 @@ for modfile in "${WAILS_DIR}/go.mod" "${BUILD_DIR}/go.mod"; do
 done
 
 # ------------------------------------------------------------- 5/9 编译
-log "[5/9] 交叉编译 govpn-desktop（darwin/amd64, purego, 无 cgo）"
+log "[5/9] 交叉编译 govpn-desktop 与提权后端 govpn（darwin/amd64, Go 1.22.5, 无 cgo）"
 FINAL_BIN="${WORK_DIR}/govpn-desktop-legacy"
+LEGACY_DAEMON_BIN="${WORK_DIR}/govpn-legacy"
 BUILD_GOFLAGS="${GOFLAGS:-} -mod=mod"
 (
   cd "${BUILD_DIR}"
   GOTOOLCHAIN=local GOFLAGS="${BUILD_GOFLAGS}" CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 \
     "${GO_LEGACY}" build -tags purego -o "${FINAL_BIN}" .
 )
-[ -f "${FINAL_BIN}" ] || fail "编译未产出二进制：${FINAL_BIN}"
+[ -f "${FINAL_BIN}" ] || fail "编译未产出桌面壳二进制：${FINAL_BIN}"
 chmod +x "${FINAL_BIN}"
-log "      产物: ${FINAL_BIN} ($(wc -c < "${FINAL_BIN}") bytes)"
+log "      桌面壳: ${FINAL_BIN} ($(wc -c < "${FINAL_BIN}") bytes)"
+
+# 提权后端来自主 module（go 1.21），必须用同一个 GO_LEGACY 编译：
+# 若误用 Go 1.26 标准版，minos=12.0 且引用 10.15+ 的 SecTrustCopyCertificateChain，
+# 10.13 上 osascript 提权拉起 ui-daemon 会 dyld 失败（表现为主界面「管理后端尚未就绪」）。
+(
+  cd "${MAIN_DIR}"
+  GOTOOLCHAIN=local GOFLAGS="${BUILD_GOFLAGS}" CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 \
+    "${GO_LEGACY}" build -trimpath -o "${LEGACY_DAEMON_BIN}" .
+)
+[ -f "${LEGACY_DAEMON_BIN}" ] || fail "编译未产出提权后端二进制：${LEGACY_DAEMON_BIN}"
+chmod +x "${LEGACY_DAEMON_BIN}"
+log "      提权后端: ${LEGACY_DAEMON_BIN} ($(wc -c < "${LEGACY_DAEMON_BIN}") bytes)"
 
 # patch 生效证据 3（最强）：读取产物 buildinfo，确认 purego 模块确实来自本地 patched 目录。
 # go version -m 对 replace 的模块会输出两行："dep ... purego v0.10.1" 与 "=> <本地路径>"。
@@ -317,18 +338,19 @@ fi
 log "      [patch 证据] 产物 buildinfo: ${PUREGO_REPLACE_LINE}"
 
 # ------------------------------------------------------------- 6/9 自检
-if [ "${VERIFY}" = "1" ]; then
-  log "[6/9] 自检 Mach-O LC_BUILD_VERSION.minos 与 SecTrustCopyCertificateChain"
+verify_macho() {
+  local target="$1"
+  local label="$2"
   [ -n "${PYTHON_BIN}" ] || fail "自检需要 python3/python；可用 PYTHON_BIN=... 指定或 VERIFY=0 跳过。"
-  "${PYTHON_BIN}" - "$(to_native "${FINAL_BIN}")" <<'PY'
+  "${PYTHON_BIN}" - "$(to_native "${target}")" "${label}" <<'PY'
 import struct
 import sys
 
-path = sys.argv[1]
+path, label = sys.argv[1], sys.argv[2]
 with open(path, "rb") as fh:
     data = fh.read()
 if data[:4] != b"\xcf\xfa\xed\xfe":
-    print("[错误] 产物不是 64 位 Mach-O（magic=%s）" % data[:4].hex(), file=sys.stderr)
+    print("[错误] %s 不是 64 位 Mach-O（magic=%s）" % (label, data[:4].hex()), file=sys.stderr)
     sys.exit(1)
 ncmds = struct.unpack_from("<I", data, 16)[0]
 off = 32
@@ -343,14 +365,20 @@ for _ in range(ncmds):
         break
     off += cmdsize
 symbols = data.count(b"SecTrustCopyCertificateChain")
-print("      minos=%s sdk=%s SecTrustCopyCertificateChain=%d" % (minos, sdk, symbols))
+print("      %s: minos=%s sdk=%s SecTrustCopyCertificateChain=%d" % (label, minos, sdk, symbols))
 if minos != "10.13.0":
-    print("[错误] minos 必须为 10.13.0，实际为 %s" % minos, file=sys.stderr)
+    print("[错误] %s 的 minos 必须为 10.13.0，实际为 %s" % (label, minos), file=sys.stderr)
     sys.exit(1)
 if symbols != 0:
-    print("[错误] 二进制中含有 SecTrustCopyCertificateChain（%d 次），10.13 会 dyld 失败" % symbols, file=sys.stderr)
+    print("[错误] %s 含有 SecTrustCopyCertificateChain（%d 次），10.13 会 dyld 失败" % (label, symbols), file=sys.stderr)
     sys.exit(1)
 PY
+}
+
+if [ "${VERIFY}" = "1" ]; then
+  log "[6/9] 自检桌面壳与提权后端的 Mach-O LC_BUILD_VERSION.minos 与 SecTrustCopyCertificateChain"
+  verify_macho "${FINAL_BIN}" "govpn-desktop"
+  verify_macho "${LEGACY_DAEMON_BIN}" "govpn"
 else
   log "[6/9] 自检已按 VERIFY=0 跳过"
 fi
@@ -368,38 +396,19 @@ if [ -n "${ICON_SRC}" ]; then
 fi
 
 DAEMON_DST="${APP_DIR}/Contents/MacOS/govpn"
-DAEMON_FROM=""
-if [ -n "${DAEMON_BIN}" ] && [ -f "${DAEMON_BIN}" ]; then
-  cp "${DAEMON_BIN}" "${DAEMON_DST}"
+DAEMON_SRC="${LEGACY_DAEMON_BIN}"
+DAEMON_FROM="built-with-GO_LEGACY"
+if [ -n "${DAEMON_BIN}" ]; then
+  [ -f "${DAEMON_BIN}" ] || fail "DAEMON_BIN 指定的提权后端不存在：${DAEMON_BIN}"
+  DAEMON_SRC="${DAEMON_BIN}"
   DAEMON_FROM="${DAEMON_BIN}"
-elif [ -f "${REPO_DIR}/build/govpn-darwin-amd64" ]; then
-  cp "${REPO_DIR}/build/govpn-darwin-amd64" "${DAEMON_DST}"
-  DAEMON_FROM="${REPO_DIR}/build/govpn-darwin-amd64"
-elif [ -f "${REPO_DIR}/dist/govpn-macos-amd64.zip" ] && [ -n "${PYTHON_BIN}" ]; then
-  if "${PYTHON_BIN}" - "$(to_native "${REPO_DIR}/dist/govpn-macos-amd64.zip")" "$(to_native "${DAEMON_DST}")" <<'PY'
-import shutil
-import sys
-import zipfile
-
-with zipfile.ZipFile(sys.argv[1]) as archive:
-    with archive.open("govpn") as source, open(sys.argv[2], "wb") as target:
-        shutil.copyfileobj(source, target)
-PY
-  then
-    DAEMON_FROM="zip:${REPO_DIR}/dist/govpn-macos-amd64.zip"
-  else
-    warn "从 dist/govpn-macos-amd64.zip 解出 govpn 失败；将产出不含提权后端的 .app。"
-  fi
-elif [ -f "${REPO_DIR}/dist/govpn-macos-amd64.zip" ]; then
-  warn "找到 dist/govpn-macos-amd64.zip 但没有 Python，无法解出 govpn；将产出不含提权后端的 .app。"
 fi
-if [ -n "${DAEMON_FROM}" ]; then
-  chmod +x "${DAEMON_DST}"
-  log "      已拷贝提权后端: ${DAEMON_FROM}"
-else
-  warn "未在 build/govpn-darwin-amd64 或 dist/govpn-macos-amd64.zip 找到提权后端；"
-  warn ".app 内暂不含 govpn。运行时可用 GOVPN_DAEMON_EXE 指定，或用 DAEMON_BIN=/path/to/govpn 重跑本脚本。"
+cp "${DAEMON_SRC}" "${DAEMON_DST}"
+chmod +x "${DAEMON_DST}"
+if [ "${VERIFY}" = "1" ]; then
+  verify_macho "${DAEMON_DST}" "app/Contents/MacOS/govpn"
 fi
+log "      已拷贝提权后端: ${DAEMON_FROM}"
 log "      .app: ${APP_DIR}"
 
 # ------------------------------------------------------------- 8/9 打包
@@ -441,9 +450,9 @@ fi
 log "[9/9] 完成"
 log "      .app: ${APP_DIR}"
 if [ -f "${APP_DIR}/Contents/MacOS/govpn" ]; then
-  log "      后端: ${APP_DIR}/Contents/MacOS/govpn"
+  log "      后端: ${APP_DIR}/Contents/MacOS/govpn（来源 ${DAEMON_FROM}）"
 else
-  warn "后端缺失：首次连接前请用 GOVPN_DAEMON_EXE 指向可用的 darwin/amd64 govpn"
+  fail "后端缺失：${APP_DIR}/Contents/MacOS/govpn 未生成"
 fi
 log "      本期未签名：首次运行请用 xattr -d com.apple.quarantine <app> 或右键打开。"
 log "      仅 Intel/amd64；Apple Silicon 不支持 macOS 10.13。"

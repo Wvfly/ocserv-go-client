@@ -101,7 +101,7 @@ func TestPersistRememberedFalseClears(t *testing.T) {
 		// WS 高级字段一并纳入「记住凭据」的写入/清除对称断言。
 		WebSocket: true, WSPath: "/chat/", WSQuery: "q=1",
 		WSSubprotocol: "chat.v2", WSPingInterval: 12, WSNoFallback: true,
-		Remember: true,
+		ALPNMode: "http1", Remember: true,
 	}
 	if err := PersistRemembered(cred, true); err != nil {
 		t.Fatal(err)
@@ -210,7 +210,7 @@ func TestRememberedFieldsClearWriteSymmetry(t *testing.T) {
 		// WS 高级字段一并纳入「记住凭据」的写入/清除对称断言。
 		WebSocket: true, WSPath: "/chat/", WSQuery: "q=1",
 		WSSubprotocol: "chat.v2", WSPingInterval: 12, WSNoFallback: true,
-		Remember: true,
+		ALPNMode: "http1", Remember: true,
 	}
 	if err := PersistRemembered(cred, true); err != nil {
 		t.Fatal(err)

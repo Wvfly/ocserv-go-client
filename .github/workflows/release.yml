@@ -27,7 +27,7 @@ jobs:
           path: release-artifacts
           merge-multiple: true
 
-      - name: Generate checksums and create Release
+      - name: Generate checksums and publish Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
@@ -35,14 +35,39 @@ jobs:
           set -euo pipefail
           cd release-artifacts
           ls -lh
-          test -f govpn-windows-amd64.zip
-          test -f govpn-linux-amd64.zip
-          test -f govpn-desktop-macos-arm64.zip
-          test -f govpn-desktop-macos-amd64.zip
-          test -f govpn-desktop-legacy-macos-amd64.zip
+          for f in govpn-windows-amd64.zip \
+                   govpn-linux-amd64.zip \
+                   govpn-desktop-macos-arm64.zip \
+                   govpn-desktop-macos-amd64.zip \
+                   govpn-desktop-legacy-macos-amd64.zip; do
+            test -s "$f" || { echo "[RELEASE] Missing or empty artifact: $f" >&2; exit 1; }
+          done
           sha256sum *.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          gh release create "$TAG" \
-            --title "$TAG" \
-            --generate-notes \
-            *.zip SHA256SUMS.txt
+
+          echo "[RELEASE] gh version: $(gh --version | head -n 1)"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            if ! gh release create "$TAG" --title "$TAG" --generate-notes; then
+              # The release may already have been created before notes generation failed.
+              if ! gh release view "$TAG" >/dev/null 2>&1; then
+                gh release create "$TAG" --title "$TAG" --notes "Release $TAG"
+              fi
+            fi
+          else
+            echo "[RELEASE] Reusing existing release $TAG"
+          fi
+
+          for f in *.zip SHA256SUMS.txt; do
+            echo "[RELEASE] Uploading $f"
+            for attempt in 1 2 3; do
+              if gh release upload "$TAG" "$f" --clobber; then
+                break
+              fi
+              if [ "$attempt" -eq 3 ]; then
+                echo "[RELEASE] Failed to upload $f after 3 attempts" >&2
+                exit 1
+              fi
+              sleep 3
+            done
+          done
+          echo "[RELEASE] Published: $(gh release view "$TAG" --json url --jq .url)"

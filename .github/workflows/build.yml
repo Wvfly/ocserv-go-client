@@ -1,0 +1,163 @@
+name: Build cross-platform artifacts
+
+on:
+  push:
+    branches:
+      - master
+      - 'ci/**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows amd64 (GUI + CLI + Wintun)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go 1.26.7
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.7'
+
+      - name: Install goversioninfo
+        run: go install github.com/josephspurrier/goversioninfo/cmd/goversioninfo@v1.7.0
+
+      - name: Build and package Windows artifacts
+        shell: cmd
+        run: scripts\build-windows-manual.bat
+
+      - name: Verify archive
+        shell: pwsh
+        run: |
+          $zip = 'dist/manual/windows/govpn-windows-amd64.zip'
+          if (-not (Test-Path $zip)) { throw "Missing $zip" }
+          Get-FileHash $zip -Algorithm SHA256 | Format-List
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip)).Entries | Select-Object FullName, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: govpn-windows-amd64
+          path: dist/manual/windows/govpn-windows-amd64.zip
+          if-no-files-found: error
+
+  linux:
+    name: Linux amd64 (CLI)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go 1.26.7
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.7'
+
+      - name: Build and package Linux CLI
+        run: |
+          set -euo pipefail
+          OUT="dist/manual/linux"
+          mkdir -p "$OUT"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o "$OUT/govpn" .
+          cp README-Linux.txt "$OUT/README-Linux.txt"
+          python3 - "$OUT/govpn-linux-amd64.zip" "$OUT/govpn" "$OUT/README-Linux.txt" <<'PY'
+          import sys, zipfile
+          zpath, bin_path, readme = sys.argv[1:4]
+          with zipfile.ZipFile(zpath, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+              info = zipfile.ZipInfo('govpn')
+              info.external_attr = 0o755 << 16
+              with open(bin_path, 'rb') as f:
+                  z.writestr(info, f.read())
+              z.write(readme, 'README-Linux.txt')
+          PY
+          head -c 20 "$OUT/govpn" | od -An -tx1
+          sha256sum "$OUT/govpn-linux-amd64.zip"
+          rm -f "$OUT/govpn" "$OUT/README-Linux.txt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: govpn-linux-amd64
+          path: dist/manual/linux/govpn-linux-amd64.zip
+          if-no-files-found: error
+
+  macos:
+    name: macOS arm64 / amd64 / 10.13 legacy (GUI + CLI)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go 1.26.7
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.7'
+
+      - name: Install Go 1.22.5 for macOS 10.13 legacy
+        run: |
+          set -euo pipefail
+          go install golang.org/dl/go1.22.5@latest
+          GO122="$(go env GOPATH)/bin/go1.22.5"
+          "$GO122" download
+          "$GO122" version
+          echo "GO122=$GO122" >> "$GITHUB_ENV"
+
+      - name: Warm module cache for legacy patches
+        run: |
+          go mod download github.com/wailsapp/wails/v3@v3.1.0
+          go mod download github.com/ebitengine/purego@v0.10.1
+
+      - name: Build standard macOS bundles (arm64 + amd64)
+        run: |
+          set -euo pipefail
+          ROOT="$PWD"
+          OUT="$ROOT/dist/manual/macos"
+          STAGE="$RUNNER_TEMP/govpn-macos-stage"
+          mkdir -p "$OUT" "$STAGE"
+          for arch in arm64 amd64; do
+            echo "==> darwin/$arch"
+            ARCH_STAGE="$STAGE/$arch"
+            APP="$ARCH_STAGE/govpn-desktop-$arch.app"
+            mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+            (cd "$ROOT/desktop" && GOOS=darwin GOARCH="$arch" CGO_ENABLED=0 \
+              go build -trimpath -tags purego -o "$APP/Contents/MacOS/govpn-desktop" .)
+            (cd "$ROOT" && GOOS=darwin GOARCH="$arch" CGO_ENABLED=0 \
+              go build -trimpath -o "$APP/Contents/MacOS/govpn" .)
+            cp "$ROOT/desktop/Info.plist" "$APP/Contents/Info.plist"
+            cp "$ROOT/desktop/icon.icns" "$APP/Contents/Resources/icon.icns"
+            cp "$ROOT/desktop/README.md" "$ARCH_STAGE/README-Desktop.md"
+            python3 - "$OUT/govpn-desktop-macos-$arch.zip" "$ARCH_STAGE" <<'PY'
+          import os, sys, zipfile
+          zpath, root = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(zpath, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+              for r, _, fs in os.walk(root):
+                  for f in fs:
+                      p = os.path.join(r, f)
+                      z.write(p, os.path.relpath(p, root).replace(os.sep, '/'))
+          PY
+          done
+          rm -rf "$STAGE"
+          shasum -a 256 "$OUT"/govpn-desktop-macos-*.zip
+
+      - name: Build macOS 10.13 legacy bundle (amd64)
+        env:
+          GO_LEGACY: ${{ env.GO122 }}
+          PYTHON_BIN: python3
+          CLEAN_WORKDIR: '0'
+        run: bash desktop/scripts/build-macos-legacy.sh
+
+      - name: Collect legacy archive
+        run: |
+          set -euo pipefail
+          cp dist/govpn-desktop-legacy-macos-amd64.zip dist/manual/macos/
+          shasum -a 256 dist/manual/macos/govpn-desktop-legacy-macos-amd64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: govpn-macos
+          path: |
+            dist/manual/macos/govpn-desktop-macos-arm64.zip
+            dist/manual/macos/govpn-desktop-macos-amd64.zip
+            dist/manual/macos/govpn-desktop-legacy-macos-amd64.zip
+          if-no-files-found: error

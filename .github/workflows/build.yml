@@ -20,6 +20,7 @@ jobs:
   windows:
     name: Windows amd64 (GUI + CLI + Wintun)
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
 
@@ -53,6 +54,7 @@ jobs:
   linux:
     name: Linux amd64 (CLI)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
 
@@ -71,8 +73,11 @@ jobs:
           if-no-files-found: error
 
   macos:
+    # All macOS targets are cross-compiled with CGO_ENABLED=0, so the larger
+    # Intel runner pool avoids the arm64 macos-latest contention/queue stalls.
     name: macOS arm64 / amd64 / 10.13 legacy (GUI + CLI)
-    runs-on: macos-latest
+    runs-on: macos-15-intel
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v6
 

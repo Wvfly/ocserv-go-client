@@ -83,11 +83,23 @@ jobs:
       - name: CI build and package macOS artifacts
         run: bash .github/scripts/ci-build-macos.sh
 
-      - uses: actions/upload-artifact@v6
+      - name: Upload macOS arm64 bundle
+        uses: actions/upload-artifact@v6
         with:
-          name: govpn-macos
-          path: |
-            dist/ci/macos/govpn-desktop-macos-arm64.zip
-            dist/ci/macos/govpn-desktop-macos-amd64.zip
-            dist/ci/macos/govpn-desktop-legacy-macos-amd64.zip
+          name: govpn-macos-arm64
+          path: dist/ci/macos/govpn-desktop-macos-arm64.zip
+          if-no-files-found: error
+
+      - name: Upload macOS amd64 bundle
+        uses: actions/upload-artifact@v6
+        with:
+          name: govpn-macos-amd64
+          path: dist/ci/macos/govpn-desktop-macos-amd64.zip
+          if-no-files-found: error
+
+      - name: Upload macOS 10.13 legacy amd64 bundle
+        uses: actions/upload-artifact@v6
+        with:
+          name: govpn-macos-legacy-amd64
+          path: dist/ci/macos/govpn-desktop-legacy-macos-amd64.zip
           if-no-files-found: error

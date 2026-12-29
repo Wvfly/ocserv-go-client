@@ -1,0 +1,111 @@
+name: Build cross-platform artifacts
+
+# CI build logic lives exclusively in .github/scripts/ and writes to dist/ci/.
+# It is deliberately isolated from the local one-click scripts in scripts/
+# (build-windows-manual.bat, build-linux-manual.bat, build-macos-manual.bat,
+# build-macos-purecmd.bat) so CI can be debugged independently.
+on:
+  push:
+    branches:
+      - master
+      - 'ci/**'
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows amd64 (GUI + CLI + Wintun)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Go 1.26.7
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.7'
+
+      - name: Install goversioninfo
+        run: go install github.com/josephspurrier/goversioninfo/cmd/goversioninfo@v1.7.0
+
+      - name: CI build and package Windows artifacts
+        shell: cmd
+        run: .github\scripts\ci-build-windows.bat
+
+      - name: Verify archive
+        shell: pwsh
+        run: |
+          $zip = 'dist/ci/windows/govpn-windows-amd64.zip'
+          if (-not (Test-Path $zip)) { throw "Missing $zip" }
+          Get-FileHash $zip -Algorithm SHA256 | Format-List
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip)).Entries | Select-Object FullName, Length
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: govpn-windows-amd64
+          path: dist/ci/windows/govpn-windows-amd64.zip
+          if-no-files-found: error
+
+  linux:
+    name: Linux amd64 (CLI)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Go 1.26.7
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.7'
+
+      - name: CI build and package Linux CLI
+        run: bash .github/scripts/ci-build-linux.sh
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: govpn-linux-amd64
+          path: dist/ci/linux/govpn-linux-amd64.zip
+          if-no-files-found: error
+
+  macos:
+    # All macOS targets are cross-compiled with CGO_ENABLED=0, so the larger
+    # Intel runner pool avoids the arm64 macos-latest contention/queue stalls.
+    name: macOS arm64 / amd64 / 10.13 legacy (GUI + CLI)
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Go 1.26.7
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.7'
+
+      - name: CI build and package macOS artifacts
+        run: bash .github/scripts/ci-build-macos.sh
+
+      - name: Upload macOS arm64 bundle
+        uses: actions/upload-artifact@v6
+        with:
+          name: govpn-macos-arm64
+          path: dist/ci/macos/govpn-desktop-macos-arm64.zip
+          if-no-files-found: error
+
+      - name: Upload macOS amd64 bundle
+        uses: actions/upload-artifact@v6
+        with:
+          name: govpn-macos-amd64
+          path: dist/ci/macos/govpn-desktop-macos-amd64.zip
+          if-no-files-found: error
+
+      - name: Upload macOS 10.13 legacy amd64 bundle
+        uses: actions/upload-artifact@v6
+        with:
+          name: govpn-macos-legacy-amd64
+          path: dist/ci/macos/govpn-desktop-legacy-macos-amd64.zip
+          if-no-files-found: error

@@ -1,0 +1,109 @@
+name: Release on tag
+
+# Pushing a version tag (e.g. v1.0.0) builds all 5 platform artifacts via the
+# reusable build workflow and publishes them as a GitHub Release with SHA256SUMS.
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ github.ref_name }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v6
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Verify artifacts and generate checksums
+        working-directory: release-artifacts
+        run: |
+          set -euo pipefail
+          ls -lh
+          for f in govpn-windows-amd64.zip \
+                   govpn-linux-amd64.zip \
+                   govpn-desktop-macos-arm64.zip \
+                   govpn-desktop-macos-amd64.zip \
+                   govpn-desktop-legacy-macos-amd64.zip; do
+            test -s "$f" || { echo "[RELEASE] Missing or empty artifact: $f" >&2; exit 1; }
+          done
+          sha256sum *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Ensure GitHub Release exists
+        id: ensure_release
+        run: |
+          set -euo pipefail
+          API="https://api.github.com/repos/${REPO}"
+          AUTH="Authorization: Bearer ${GH_TOKEN}"
+          ACCEPT="Accept: application/vnd.github+json"
+
+          # Reuse an existing release (e.g. re-running a tag after a partial failure).
+          HTTP=$(curl -sS -o /tmp/release.json -w '%{http_code}' \
+            -H "$AUTH" -H "$ACCEPT" "${API}/releases/tags/${TAG}")
+          if [ "$HTTP" = "200" ]; then
+            REL_ID=$(python3 -c "import json;print(json.load(open('/tmp/release.json'))['id'])")
+          elif [ "$HTTP" = "404" ]; then
+            python3 -c 'import json,os; print(json.dumps({"tag_name": os.environ["TAG"], "name": os.environ["TAG"], "generate_release_notes": True}))' > /tmp/create.json
+            HTTP=$(curl -sS -o /tmp/release.json -w '%{http_code}' -X POST \
+              -H "$AUTH" -H "$ACCEPT" -H "Content-Type: application/json" \
+              --data-binary @/tmp/create.json "${API}/releases")
+            if [ "$HTTP" != "201" ]; then
+              echo "[RELEASE] create failed HTTP ${HTTP}" >&2
+              cat /tmp/release.json >&2
+              exit 1
+            fi
+            REL_ID=$(python3 -c "import json;print(json.load(open('/tmp/release.json'))['id'])")
+          else
+            echo "[RELEASE] lookup failed HTTP ${HTTP}" >&2
+            cat /tmp/release.json >&2
+            exit 1
+          fi
+          echo "[RELEASE] Using release id ${REL_ID} for ${TAG}"
+          echo "id=${REL_ID}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload release assets
+        working-directory: release-artifacts
+        run: |
+          set -euo pipefail
+          UPLOAD="https://uploads.github.com/repos/${REPO}"
+          AUTH="Authorization: Bearer ${GH_TOKEN}"
+          REL_ID="${{ steps.ensure_release.outputs.id }}"
+
+          for f in *.zip SHA256SUMS.txt; do
+            echo "[RELEASE] Uploading $f"
+            for attempt in 1 2 3; do
+              HTTP=$(curl -sS -o /tmp/upload.json -w '%{http_code}' -X POST \
+                -H "$AUTH" -H "Accept: application/vnd.github+json" \
+                -H "Content-Type: application/octet-stream" \
+                --data-binary "@${f}" \
+                "${UPLOAD}/releases/${REL_ID}/assets?name=${f}")
+              if [ "$HTTP" = "201" ]; then
+                echo "[RELEASE] OK $f (HTTP 201)"
+                break
+              fi
+              echo "[RELEASE] upload $f failed HTTP ${HTTP} (attempt ${attempt}/3)" >&2
+              cat /tmp/upload.json >&2
+              if [ "$attempt" -eq 3 ]; then
+                exit 1
+              fi
+              sleep 3
+            done
+          done
+          echo "[RELEASE] Published all assets for ${TAG}"

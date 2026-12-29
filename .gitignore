@@ -17,6 +17,8 @@ dist/
 
 # 第三方二进制（从官网下载，不入库）
 wintun.dll
+# 例外：CI 随仓库携带官方签名 Wintun 0.14.1，避免每次 CI 重复下载
+!/.github/workflows/wintun.dll
 
 # 临时构建/测试缓存目录
 tmp/

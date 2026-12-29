@@ -1,0 +1,48 @@
+name: Release on tag
+
+# Pushing a version tag (e.g. v1.0.0) builds all 5 platform artifacts via the
+# reusable build workflow and publishes them as a GitHub Release with SHA256SUMS.
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v6
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate checksums and create Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd release-artifacts
+          ls -lh
+          test -f govpn-windows-amd64.zip
+          test -f govpn-linux-amd64.zip
+          test -f govpn-desktop-macos-arm64.zip
+          test -f govpn-desktop-macos-amd64.zip
+          test -f govpn-desktop-legacy-macos-amd64.zip
+          sha256sum *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release create "$TAG" \
+            --title "$TAG" \
+            --generate-notes \
+            *.zip SHA256SUMS.txt

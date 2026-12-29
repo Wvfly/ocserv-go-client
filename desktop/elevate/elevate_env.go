@@ -28,10 +28,15 @@ func buildEnvPrefix(configDir, statePath string, uid, gid int) []string {
 	return tokens
 }
 
-// nohupCommand 构造脱离 osascript 生命周期的后台 shell 命令。
-// logPath 非空时 stdout/stderr 追写到该日志文件（便于诊断 dyld/quarantine 等
-// 后端启动失败），否则退回 /dev/null。整个 token 经 shellQuote 转义，含空格安全。
-func nohupCommand(exe string, args []string, logPath string) string {
+// backgroundCommand 构造脱离 osascript 生命周期的后台 shell 命令。
+//
+// 不能用 nohup：osascript 的 “do shell script” 没有控制终端，macOS BSD nohup
+// 会调用 ioctl(TIOCDETACH) 并在 errno 非 ENOTTY 时直接 err(1) 退出，导致
+// 后端根本没执行（日志里只有 "nohup: can't detach from console"）。
+// 改为由调用方前置 sh 内建 `trap '' HUP;` 忽略 SIGHUP、stdin 从 /dev/null 重定向，
+// logPath 非空时 stdout/stderr 追写到该日志文件，否则退回 /dev/null。
+// 整个 token 经 shellQuote 转义，含空格安全。
+func backgroundCommand(exe string, args []string, logPath string) string {
 	tokens := make([]string, 0, len(args)+1)
 	tokens = append(tokens, shellQuote(exe))
 	for _, arg := range args {
@@ -41,7 +46,18 @@ func nohupCommand(exe string, args []string, logPath string) string {
 	if strings.TrimSpace(logPath) != "" {
 		redirect = ">> " + shellQuote(logPath) + " 2>&1"
 	}
-	return "nohup " + strings.Join(tokens, " ") + " " + redirect + " &"
+	return strings.Join(tokens, " ") + " </dev/null " + redirect + " &"
+}
+
+// buildLaunchShellCommand 构造传给 osascript 的完整 shell 命令：
+// 先由 sh 内建 trap 忽略 SIGHUP（必须在 env 之前），再拼接 env 前缀与后台命令。
+// 复制 envPrefix，绝不污染调用方的底层数组；darwin 生产路径与本函数共用同一实现，
+// 避免单测手工拼命令导致「测试绿但真机无效」。
+func buildLaunchShellCommand(envPrefix []string, exe string, args []string, logPath string) string {
+	tokens := make([]string, 0, len(envPrefix)+len(args)+1)
+	tokens = append(tokens, envPrefix...)
+	tokens = append(tokens, backgroundCommand(exe, args, logPath))
+	return "trap '' HUP; " + strings.Join(tokens, " ")
 }
 
 // shellQuote 按 POSIX sh 规则给单个 token 加单引号；内嵌单引号用 '\'' 写法转义。

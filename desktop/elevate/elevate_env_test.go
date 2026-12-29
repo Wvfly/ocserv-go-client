@@ -82,26 +82,37 @@ func TestShellQuoteRejectsUnquotedSpaces(t *testing.T) {
 	}
 }
 
-// TestNohupCommandAppendsLogWithSpaces 验证含空格日志路径被整体加单引号且追写重定向正确。
-func TestNohupCommandAppendsLogWithSpaces(t *testing.T) {
+// TestBackgroundCommandAppendsLogWithSpaces 验证含空格日志路径被整体加单引号、
+// stdin 从 /dev/null 重定向且 stdout/stderr 追写重定向正确，且不再使用 nohup。
+func TestBackgroundCommandAppendsLogWithSpaces(t *testing.T) {
 	const logPath = "/Users/test user/Library/Application Support/govpn/ui-daemon.log"
-	got := nohupCommand("/Applications/GoVPN.app/Contents/MacOS/govpn", []string{"ui-daemon"}, logPath)
-	want := "nohup '/Applications/GoVPN.app/Contents/MacOS/govpn' 'ui-daemon' >> " +
+	got := backgroundCommand("/Applications/GoVPN.app/Contents/MacOS/govpn", []string{"ui-daemon"}, logPath)
+	want := "'/Applications/GoVPN.app/Contents/MacOS/govpn' 'ui-daemon' </dev/null >> " +
 		"'/Users/test user/Library/Application Support/govpn/ui-daemon.log' 2>&1 &"
 	if got != want {
-		t.Fatalf("nohupCommand = %q，期望 %q", got, want)
+		t.Fatalf("backgroundCommand = %q，期望 %q", got, want)
 	}
-	if strings.Contains(got, "/dev/null") {
+	if strings.Contains(got, "nohup") {
+		t.Error("不得使用 nohup（macOS BSD nohup 在无 tty 环境 TIOCDETACH 失败）")
+	}
+	if !strings.Contains(got, "</dev/null") {
+		t.Error("后台命令必须从 /dev/null 重定向 stdin")
+	}
+	if strings.Contains(got, ">/dev/null") {
 		t.Error("日志路径非空时不应丢弃输出到 /dev/null")
 	}
 }
 
-// TestNohupCommandEmptyLogPathKeepsDevNull 验证 logPath 为空时保持旧行为。
-func TestNohupCommandEmptyLogPathKeepsDevNull(t *testing.T) {
-	got := nohupCommand("/opt/govpn/govpn", []string{"ui-daemon", "--quiet"}, "")
-	want := "nohup '/opt/govpn/govpn' 'ui-daemon' '--quiet' >/dev/null 2>&1 &"
+// TestBackgroundCommandEmptyLogPathKeepsDevNull 验证 logPath 为空时只把输出丢弃到
+// /dev/null，stdin 仍从 /dev/null 重定向，且不含 nohup。
+func TestBackgroundCommandEmptyLogPathKeepsDevNull(t *testing.T) {
+	got := backgroundCommand("/opt/govpn/govpn", []string{"ui-daemon", "--quiet"}, "")
+	want := "'/opt/govpn/govpn' 'ui-daemon' '--quiet' </dev/null >/dev/null 2>&1 &"
 	if got != want {
-		t.Fatalf("nohupCommand = %q，期望 %q", got, want)
+		t.Fatalf("backgroundCommand = %q，期望 %q", got, want)
+	}
+	if strings.Contains(got, "nohup") {
+		t.Error("不得使用 nohup")
 	}
 }
 
@@ -114,23 +125,49 @@ func TestAppleScriptQuoteEscapesBackslashAndDoubleQuote(t *testing.T) {
 	}
 }
 
-// TestLaunchShellCommandAppleScriptEscaping 验证 env 前缀 + 含空格日志命令经
-// AppleScript 转义后仍保留完整单引号路径与追写重定向。
+// TestLaunchShellCommandAppleScriptEscaping 验证 trap 前缀 + env 前缀 + 含空格
+// 日志命令经 AppleScript 转义后仍保留完整单引号路径与追写重定向。
 func TestLaunchShellCommandAppleScriptEscaping(t *testing.T) {
 	const configDir = "/Users/test user/Library/Application Support/govpn"
 	const statePath = "/var/run/govpn/state.json"
 	const logPath = configDir + "/ui-daemon.log"
-	tokens := append(buildEnvPrefix(configDir, statePath, 501, 20),
-		nohupCommand("/Applications/GoVPN.app/Contents/MacOS/govpn", []string{"ui-daemon"}, logPath))
-	shellCmd := strings.Join(tokens, " ")
+	envPrefix := buildEnvPrefix(configDir, statePath, 501, 20)
+	shellCmd := buildLaunchShellCommand(envPrefix,
+		"/Applications/GoVPN.app/Contents/MacOS/govpn", []string{"ui-daemon"}, logPath)
+	if !strings.HasPrefix(shellCmd, "trap '' HUP; env ") {
+		t.Errorf("trap 必须位于 env 前缀之前: %s", shellCmd)
+	}
 	script := `do shell script "` + appleScriptQuote(shellCmd) + `" with administrator privileges`
 	for _, want := range []string{
+		"trap '' HUP; env ",
 		"GOVPN_UI_CONFIG_DIR='/Users/test user/Library/Application Support/govpn'",
 		"GOVPN_STATE_PATH='/var/run/govpn/state.json'",
-		">> '/Users/test user/Library/Application Support/govpn/ui-daemon.log' 2>&1 &",
+		"</dev/null >> '/Users/test user/Library/Application Support/govpn/ui-daemon.log' 2>&1 &",
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("AppleScript 命令缺少 %q: %s", want, script)
 		}
+	}
+}
+
+// TestBackgroundShellNeverUsesNohupAndTrapsHUP 是 macOS BSD nohup 崩溃的回归护栏：
+// 生成的 shellCmd 不含 nohup，以 `trap '' HUP; ` 开头，且把 stdin 指向 /dev/null。
+func TestBackgroundShellNeverUsesNohupAndTrapsHUP(t *testing.T) {
+	envPrefix := buildEnvPrefix("/Users/testuser/Library/Application Support/govpn",
+		"/var/run/govpn/state.json", 501, 20)
+	shellCmd := buildLaunchShellCommand(envPrefix, "/opt/govpn/govpn", []string{"ui-daemon"},
+		"/Users/testuser/Library/Application Support/govpn/ui-daemon.log")
+	if strings.Contains(shellCmd, "nohup") {
+		t.Errorf("shellCmd 不得包含 nohup: %s", shellCmd)
+	}
+	if !strings.HasPrefix(shellCmd, "trap '' HUP; env ") {
+		t.Errorf("shellCmd 必须以 trap '' HUP; env 开头（trap 在 env 之前）: %s", shellCmd)
+	}
+	if !strings.Contains(shellCmd, "</dev/null") {
+		t.Errorf("shellCmd 必须重定向 stdin 到 /dev/null: %s", shellCmd)
+	}
+	// 复制 envPrefix，不得污染调用方底层数组。
+	if len(envPrefix) != 5 || envPrefix[0] != "env" {
+		t.Errorf("envPrefix 被污染: %q", envPrefix)
 	}
 }

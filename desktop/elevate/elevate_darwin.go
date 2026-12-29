@@ -16,9 +16,10 @@ import (
 // Launch 通过 osascript 的 “with administrator privileges” 弹出系统密码框，
 // 以 root 权限拉起 exe。
 //
-// 内部命令用 nohup ... >> <configDir>/ui-daemon.log 2>&1 &（无法落盘日志时
-// 退回 >/dev/null 2>&1）让提权进程脱离 osascript 生命周期，
-// 避免授权对话框关闭或 osascript 退出时连带终止后端，同时保留启动失败诊断。
+// 内部命令用 trap '' HUP; env ... <exe> ... </dev/null >> <log> 2>&1 &
+// （无法落盘日志时退回 >/dev/null 2>&1）让提权进程脱离 osascript 生命周期：
+// 不调用 BSD nohup（无控制终端时 TIOCDETACH 会失败退出），而是由 /bin/sh 先忽略
+// SIGHUP，后台子进程继承 SIG_IGN(HUP)，同时保留启动失败诊断。
 //
 // 返回 Started=true、PID=0：PID 由 ui-daemon 写入的标记文件回传。
 func (platformLauncher) Launch(exe string, args []string) (LaunchResult, error) {
@@ -55,8 +56,8 @@ func (platformLauncher) Launch(exe string, args []string) (LaunchResult, error) 
 	// 表现为 "connect: no such file or directory"。
 	envPrefix := buildEnvPrefix(configDir, credential.StatePath(), os.Getuid(), os.Getgid())
 
-	tokens := append(envPrefix, nohupCommand(exe, args, logPath))
-	shellCmd := strings.Join(tokens, " ")
+	// trap 是 sh 内建命令，必须位于 env 前缀之前；后台子进程继承 SIG_IGN(HUP)。
+	shellCmd := buildLaunchShellCommand(envPrefix, exe, args, logPath)
 	// do shell script 的参数是 AppleScript 字符串字面量，需转义反斜杠和双引号。
 	script := `do shell script "` + appleScriptQuote(shellCmd) + `" with administrator privileges`
 

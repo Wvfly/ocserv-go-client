@@ -4,8 +4,8 @@ REM  CI-only Windows build for GitHub Actions (NOT a local manual script)
 REM
 REM  Isolated from scripts/build-windows-manual.bat:
 REM    - output goes to dist\ci\windows\ (never dist\manual\windows\)
-REM    - downloads & verifies the official signed Wintun 0.14.1 DLL itself
-REM      (wintun.dll is gitignored and absent on a fresh CI checkout)
+REM    - uses the official signed Wintun 0.14.1 DLL checked in at
+REM      .github\workflows\wintun.dll (verified by SHA256, no download per run)
 REM    - verifies PE subsystem / icon / archive entries via ci_win_tools.py
 REM
 REM  Output: dist\ci\windows\govpn-windows-amd64.zip only
@@ -24,11 +24,7 @@ set "SYSO_EXISTED=0"
 set "SYSO_RESTORED=1"
 set "IN_DESKTOP=0"
 
-if defined RUNNER_TEMP (
-    set "WINTUN_DIR=%RUNNER_TEMP%\govpn-ci-wintun"
-) else (
-    set "WINTUN_DIR=%TEMP%\govpn-ci-wintun"
-)
+set "WINTUN_SRC=%ROOT%\.github\workflows\wintun.dll"
 
 echo.
 echo [CI-WIN 1/7] Environment check
@@ -67,7 +63,7 @@ if not defined PY_BIN (
 )
 echo       PY_BIN=%PY_BIN%
 
-for %%F in ("%DESKTOP%\icon.ico" "%DESKTOP%\scripts\versioninfo.json" "%ROOT%\README-Windows.txt" "%ROOT%\dist\README-Desktop.md" "%TOOLS%") do (
+for %%F in ("%DESKTOP%\icon.ico" "%DESKTOP%\scripts\versioninfo.json" "%DESKTOP%\README.md" "%ROOT%\README-Windows.txt" "%WINTUN_SRC%" "%TOOLS%") do (
     if not exist %%~F (
         echo [ERROR] Missing required file: %%~F
         goto :fail
@@ -75,12 +71,8 @@ for %%F in ("%DESKTOP%\icon.ico" "%DESKTOP%\scripts\versioninfo.json" "%ROOT%\RE
 )
 
 echo.
-echo [CI-WIN 2/7] Fetch and verify official signed Wintun 0.14.1 DLL
-"%PY_BIN%" "%TOOLS%" fetch-wintun "%WINTUN_DIR%" || goto :fail
-if not exist "%WINTUN_DIR%\wintun.dll" (
-    echo [ERROR] Wintun DLL was not extracted
-    goto :fail
-)
+echo [CI-WIN 2/7] Verify checked-in official signed Wintun 0.14.1 DLL
+"%PY_BIN%" "%TOOLS%" check-wintun "%WINTUN_SRC%" || goto :fail
 
 echo.
 echo [CI-WIN 3/7] Prepare CI output directory
@@ -88,9 +80,9 @@ if not exist "%OUT%" mkdir "%OUT%" || goto :fail
 for %%F in (govpn-desktop.exe govpn-ui.exe govpn.exe wintun.dll README-Windows.txt README-Desktop.md govpn-windows-amd64.zip) do (
     if exist "%OUT%\%%F" del /q "%OUT%\%%F" || goto :fail
 )
-copy /Y "%WINTUN_DIR%\wintun.dll" "%OUT%\wintun.dll" >nul || goto :fail
+copy /Y "%WINTUN_SRC%" "%OUT%\wintun.dll" >nul || goto :fail
 copy /Y "%ROOT%\README-Windows.txt" "%OUT%\README-Windows.txt" >nul || goto :fail
-copy /Y "%ROOT%\dist\README-Desktop.md" "%OUT%\README-Desktop.md" >nul || goto :fail
+copy /Y "%DESKTOP%\README.md" "%OUT%\README-Desktop.md" >nul || goto :fail
 
 echo.
 echo [CI-WIN 4/7] Generate icon resource and build govpn-desktop.exe
